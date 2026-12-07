@@ -506,6 +506,7 @@ function sendPoolError(res: Response, error: any): void {
     return;
   }
   if (sendRateLimitResponse(res, error)) return;
+  console.error("Pool upstream failure:", error?.status ?? error?.name, error?.error?.error?.message ?? error?.message);
   const upstreamStatus = error?.status;
   const timeout = error?.name === "APIConnectionTimeoutError";
   const status = timeout ? 504 : !upstreamStatus || upstreamStatus === 401 || upstreamStatus >= 500 ? 503 : upstreamStatus;
