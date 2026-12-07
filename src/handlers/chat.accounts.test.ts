@@ -228,3 +228,17 @@ test("pool API key precedence is explicit and prevents activation without changi
   const r = await h.chat(); assert.equal(r.status, 200); await r.text();
   assert.equal(h.store.view().mode, "pool");
 });
+
+for (const stream of [false, true]) {
+  test(`pool passes an upstream request error message through (prompt too long): stream=${stream}`, async t => {
+    const h = await poolHarness(t, (_req, res) => {
+      res.writeHead(400, { "content-type": "application/json", "x-should-retry": "false" });
+      res.end(JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 1099120 tokens > 1000000 maximum" } }));
+    });
+    const r = await h.chat(stream);
+    assert.equal(r.status, 400);
+    const body = await r.json() as any;
+    assert.match(body.error.message, /prompt is too long/);
+    assert.equal(body.error.type, "invalid_request_error");
+  });
+}
