@@ -509,7 +509,18 @@ function sendPoolError(res: Response, error: any): void {
   const upstreamStatus = error?.status;
   const timeout = error?.name === "APIConnectionTimeoutError";
   const status = timeout ? 504 : !upstreamStatus || upstreamStatus === 401 || upstreamStatus >= 500 ? 503 : upstreamStatus;
-  res.status(status).json({ error: { message: "Upstream request failed", type: "api_error", code: upstreamStatus === 401 ? "credentials_unavailable" : "upstream_error", param: null } });
+  // A request error (4xx other than auth) is about the request, not the account: pass Anthropic's
+  // message through so the client can act on it (e.g. "prompt is too long" triggers compaction).
+  const requestError = status >= 400 && status < 500 && upstreamStatus !== 401 && !timeout;
+  const upstreamMessage = requestError ? error?.error?.error?.message : undefined;
+  res.status(status).json({
+    error: {
+      message: typeof upstreamMessage === "string" && upstreamMessage ? upstreamMessage : "Upstream request failed",
+      type: requestError ? (error?.error?.error?.type ?? "invalid_request_error") : "api_error",
+      code: upstreamStatus === 401 ? "credentials_unavailable" : "upstream_error",
+      param: null,
+    },
+  });
 }
 
 async function handlePoolChat(res: Response, body: OpenAIChatRequest & { tools?: OpenAITool[] }, router: ReturnType<typeof getAccountRouter>) {
