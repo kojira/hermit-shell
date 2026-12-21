@@ -26,6 +26,28 @@ test("publishes claude-sonnet-5-5", () => {
   assert.ok(body.data.some((model: { id: string }) => model.id === "claude-sonnet-5-5"));
 });
 
+test("publishes claude-opus-5-6", () => {
+  let body: any;
+  handleModels({} as Request, {
+    json(value: unknown) {
+      body = value;
+    },
+  } as Response);
+
+  assert.ok(body.data.some((model: { id: string }) => model.id === "claude-opus-5-6"));
+});
+
+test("publishes claude-sonnet-5-6", () => {
+  let body: any;
+  handleModels({} as Request, {
+    json(value: unknown) {
+      body = value;
+    },
+  } as Response);
+
+  assert.ok(body.data.some((model: { id: string }) => model.id === "claude-sonnet-5-6"));
+});
+
 test("publishes claude-fable-5-2", () => {
   let body: any;
   handleModels({} as Request, {
