@@ -123,7 +123,7 @@ async function handleBonsaiStreaming(
     return;
   }
 
-  const observe = observeBonsai(diagnostics);
+  const { observe, eof } = observeBonsai(diagnostics);
   const decoder = new TextDecoder();
   try {
     while (true) {
@@ -133,6 +133,7 @@ async function handleBonsaiStreaming(
       res.write(chunk);
       observe(chunk);
     }
+    eof();
   } catch {
     diagnostics.fields.failed = true;
   } finally {
@@ -236,7 +237,8 @@ export async function handleChatCompletions(
   req: Request,
   res: Response
 ): Promise<void> {
-  const diagnostics = responseDiagnostics(res, req.body);
+  const bonsai = isBonsaiModel(req.body?.model);
+  const diagnostics = responseDiagnostics(res, req.body, bonsai);
   try {
     const body = req.body as OpenAIChatRequest & { tools?: OpenAITool[] };
 
@@ -265,7 +267,7 @@ export async function handleChatCompletions(
     }
 
     // Bonsai モデルの場合はローカルサーバーに転送
-    if (isBonsaiModel(body.model)) {
+    if (bonsai) {
       if (body.stream) {
         await handleBonsaiStreaming(req, res, diagnostics);
       } else {
@@ -366,7 +368,9 @@ async function streamMessage(
     signal ? { signal } : undefined
   );
   onOpen?.();
-  return accumulateMessage(events as any, onText, diagnostics.upstream);
+  const message = await accumulateMessage(events as any, onText, diagnostics.upstream);
+  diagnostics.anthropicEOF();
+  return message;
 }
 
 function isAbortError(error: unknown): boolean {

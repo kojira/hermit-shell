@@ -262,6 +262,7 @@ function captureDiagnostics(t: TestContext) {
     assert.doesNotMatch(args[0], /[\r\n]/);
     const record = JSON.parse(args[0]);
     assert.equal(record.event, "chat_response");
+    assert.equal(record.failed, record.outcome === "error");
     assert.equal(new Date(record.timestamp).toISOString(), record.timestamp);
     return record;
   };
@@ -336,7 +337,8 @@ test("Bonsai passthrough observes OpenAI metadata without changing JSON or SSE",
   const usage = { completion_tokens: 3 };
   const json = { choices: [{ message, finish_reason: "tool_calls" }], usage };
   const chunk = { choices: [{ delta: message, finish_reason: "tool_calls" }], usage };
-  const sse = `data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`;
+  const partial = `data: ${JSON.stringify(chunk)}\n\n`;
+  let sse = partial + "data: [DONE]\n\n";
   const h = await poolHarness(t, (_req, res, body) => {
     res.writeHead(200, { "content-type": body.stream ? "text/event-stream" : "application/json" });
     res.end(body.stream ? sse : JSON.stringify(json));
@@ -353,5 +355,59 @@ test("Bonsai passthrough observes OpenAI metadata without changing JSON or SSE",
     assert.equal(record.convertedToolCount, 1);
     assert.equal(record.outputTokens, 3);
     assert.equal(record.finishReason, "tool_calls");
+    assert.equal(record.outcome, "completed");
+  }
+  sse = partial;
+  const response = await h.post("/v1/chat/completions", { model: "bonsai", messages: [], stream: true });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), partial);
+  assert.equal(read().outcome, "error");
+});
+
+test("history flags use only the latest assistant and its following tool results", async t => {
+  const h = await poolHarness(t, (_req, res) => ok(res));
+  const read = captureDiagnostics(t);
+  const user = { role: "user", content: "SECRET prompt" };
+  const assistant = { role: "assistant", content: "SECRET reply" };
+  const fn = { name: "SECRET_tool", arguments: "{}" };
+  const mixed = { ...assistant, tool_calls: [{ id: "SECRET_id", type: "function", function: fn }] };
+  const tool = { role: "tool", tool_call_id: "SECRET_id", content: "SECRET result" };
+  const system = { role: "system", content: "SECRET system" };
+  const stale = [user, mixed, tool, user];
+  for (const [tail, priorMixedAssistant, userAfterToolResults] of [
+    [[assistant, user], false, false],
+    [[mixed, tool], true, false],
+    [[{ ...mixed, content: null }, tool, user], false, true],
+    [[mixed, tool, system, user], true, true],
+  ] as const) {
+    const response = await h.post("/v1/chat/completions", {
+      model: "claude-sonnet-4-6", messages: [...stale, ...tail],
+      tools: [{ type: "function", function: { name: fn.name, parameters: { type: "object" } } }],
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+    const record = read();
+    assert.equal(record.priorMixedAssistant, priorMixedAssistant);
+    assert.equal(record.userAfterToolResults, userAfterToolResults);
+  }
+});
+
+for (const pool of [true, false]) test(`clean EOF without message_stop is an error for SSE and aggregation, pool=${pool}`, async t => {
+  const h = await poolHarness(t, (_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(success.replace(event({ type: "message_stop" }), ""));
+  });
+  if (!pool) assert.equal((await h.mutate({ action: "mode", mode: "legacy" })).status, 200);
+  const read = captureDiagnostics(t);
+  for (const stream of [false, true]) {
+    const response = await h.chat(stream);
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    if (stream) assert.match(body, /hello[\s\S]*\[DONE\]/);
+    else assert.equal(JSON.parse(body).choices[0].message.content, "hello");
+    const record = read();
+    assert.equal(record.outcome, "error");
+    assert.equal(record.stopReason, "end_turn");
+    assert.equal(record.convertedTextLength, 5);
   }
 });
