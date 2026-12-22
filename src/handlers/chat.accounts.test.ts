@@ -411,3 +411,49 @@ for (const pool of [true, false]) test(`clean EOF without message_stop is an err
     assert.equal(record.convertedTextLength, 5);
   }
 });
+
+for (const pool of [true, false]) test(`explicit refusal is terminal before tool conversion, pool=${pool}`, async t => {
+  let fixture = "";
+  const h = await poolHarness(t, (_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(fixture);
+  });
+  if (!pool) assert.equal((await h.mutate({ action: "mode", mode: "legacy" })).status, 200);
+  const read = captureDiagnostics(t);
+  const error = {
+    message: "Claudeが応答を拒否しました。", type: "invalid_request_error", code: "refusal", param: null, retryable: false,
+  };
+  for (const stream of [false, true]) for (const tools of [false, true]) for (const text of ["", "SECRET partial"]) {
+    const index = text ? 1 : 0;
+    fixture = event({ type: "message_start", message: { content: [] } }) +
+      (text ? event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
+        event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }) +
+        event({ type: "content_block_stop", index: 0 }) : "") +
+      (tools ? event({ type: "content_block_start", index, content_block: {
+        type: "tool_use", name: "lookup", id: "SECRET_call", input: { key: "SECRET" },
+      } }) + event({ type: "content_block_stop", index }) : "") +
+      event({ type: "message_delta", delta: { stop_reason: "refusal" }, usage: { output_tokens: 7 } }) +
+      event({ type: "message_stop" });
+    const attempts = h.attempts.length;
+    const response = await h.chat(stream, tools);
+    assert.equal(response.status, stream ? 200 : 400);
+    if (stream) {
+      const frames = (await response.text()).split("\n\n").filter(Boolean).map(s => s.slice(6));
+      assert.equal(frames.pop(), "[DONE]");
+      assert.deepEqual(JSON.parse(frames.pop()!), { error: { ...error, status: 400 } });
+      const chunks = frames.map(s => JSON.parse(s));
+      assert.ok(chunks.every(c => c.choices[0].finish_reason === null && !c.choices[0].delta.tool_calls && !c.usage));
+      assert.equal(chunks.map(c => c.choices[0].delta.content).join(""), text);
+    } else {
+      assert.deepEqual(await response.json(), { error: { ...error, partial_text: text } });
+    }
+    assert.equal(h.attempts.length, attempts + 1);
+    const record = read();
+    assert.equal(record.outcome, "error");
+    assert.equal(record.stopReason, "refusal");
+    assert.equal(record.finishReason, null);
+    assert.equal(record.convertedToolCount, 0);
+    assert.equal(record.convertedTextLength, text.length);
+    assert.doesNotMatch(JSON.stringify(record), /SECRET/);
+  }
+});

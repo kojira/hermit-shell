@@ -380,7 +380,27 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
-function sendConverted(res: Response, diagnostics: Diagnostics, response: any) {
+const refusalError = {
+  message: "Claudeが応答を拒否しました。",
+  type: "invalid_request_error",
+  code: "refusal",
+  param: null,
+  retryable: false,
+};
+
+function sendConverted(res: Response, diagnostics: Diagnostics, message: any, model: string, tools: boolean) {
+  // Refusal takes precedence over tool_use blocks, even in a mixed response.
+  if (message.stop_reason === "refusal") {
+    diagnostics.fields.failed = true;
+    const partialText = message.content
+      .map((block: any) => block.type === "text" && typeof block.text === "string" ? block.text : "")
+      .join("");
+    diagnostics.fields.convertedTextLength = partialText.length;
+    res.status(400).json({ error: { ...refusalError, partial_text: partialText } });
+    return;
+  }
+  const convert = tools ? convertResponseWithTools : convertResponse;
+  const response = convert(message, model);
   diagnostics.converted(response.choices[0]);
   res.json(response);
 }
@@ -393,7 +413,7 @@ async function handleNonStreaming(
 ): Promise<void> {
   // 集約中のエラーは呼び出し側の try/catch が 500 として正直に返す（部分応答を返さない）。
   const finalMsg = await streamMessage(diagnostics, anthropicReq);
-  sendConverted(res, diagnostics, convertResponse(finalMsg, requestedModel));
+  sendConverted(res, diagnostics, finalMsg, requestedModel, false);
 }
 
 /** tools付き非ストリーミング。tool_use を OpenAI tool_calls 形式に変換して返す。 */
@@ -404,7 +424,7 @@ async function handleNonStreamingWithTools(
   requestedModel: string
 ): Promise<void> {
   const finalMsg = await streamMessage(diagnostics, anthropicReq);
-  sendConverted(res, diagnostics, convertResponseWithTools(finalMsg, requestedModel));
+  sendConverted(res, diagnostics, finalMsg, requestedModel, true);
 }
 
 /**
@@ -441,6 +461,13 @@ async function runSseStream(
     }, openSSE);
     // 切断時 SDK の反復は静かに終わり部分メッセージが返るため、書き込まずに終える。
     if (controller.signal.aborted || res.writableEnded) return;
+    if (finalMsg.stop_reason === "refusal") {
+      // Text deltas have already been delivered; never flush buffered tool calls.
+      diagnostics.fields.failed = true;
+      res.write(`data: ${JSON.stringify({ error: { ...refusalError, status: 400 } })}\n\n`);
+      sendDone(res);
+      return;
+    }
     writeFinal(ctx, finalMsg);
     if (includeUsage && finalMsg.usage) {
       res.write(createUsageChunk(ctx.id, ctx.model, ctx.created, finalMsg.usage));
@@ -571,8 +598,7 @@ async function handlePoolChat(res: Response, diagnostics: Diagnostics, body: Ope
   try {
     const message = await execute(controller.signal);
     if (!controller.signal.aborted && !res.writableEnded) {
-      const convert = hasTools(body) ? convertResponseWithTools : convertResponse;
-      sendConverted(res, diagnostics, convert(message, body.model));
+      sendConverted(res, diagnostics, message, body.model, hasTools(body));
     }
   } catch (error) {
     if (!controller.signal.aborted && !res.writableEnded) sendPoolError(res, error);
