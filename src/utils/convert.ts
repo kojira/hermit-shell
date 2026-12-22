@@ -24,17 +24,12 @@ export function modelSupportsTemperature(model: string): boolean {
   return !TEMPERATURE_UNSUPPORTED_PREFIXES.some((p) => model.startsWith(p));
 }
 
-// 付与すべき temperature を返す。非対応モデルでは undefined を返し、
-// 黙って落とさずログに残す。
 export function resolveTemperature(
   model: string,
   temperature: number | undefined
 ): number | undefined {
   if (temperature === undefined) return undefined;
   if (!modelSupportsTemperature(model)) {
-    console.log(
-      `[hermit-shell] モデル ${model} は temperature 非対応のため除去した (要求値: ${temperature})`
-    );
     return undefined;
   }
   return temperature;

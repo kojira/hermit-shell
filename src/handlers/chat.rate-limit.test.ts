@@ -240,6 +240,8 @@ test("downstream disconnect aborts upstream after stream opened", async (t) => {
     res.writeHead(200, { "content-type": "text/event-stream" });
     res.write(start);
   });
+  const records: any[] = [];
+  t.mock.method(console, "info", (line: string) => records.push(JSON.parse(line)));
   const controller = new AbortController();
   const response = await h.post(true, false, controller.signal);
   await response.body!.getReader().read();
@@ -248,5 +250,10 @@ test("downstream disconnect aborts upstream after stream opened", async (t) => {
     const timer = setTimeout(() => reject(new Error("upstream not aborted")), 2000);
     upstreamClosed.then(() => clearTimeout(timer));
   })]);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].outcome, "disconnected");
+  assert.equal(records[0].upstreamTextLength, 5);
+  assert.equal(records[0].convertedTextLength, 5);
+  assert.equal(records[0].finishReason, null);
   assert.equal(h.attempts(), 1);
 });
