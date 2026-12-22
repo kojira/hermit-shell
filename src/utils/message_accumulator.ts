@@ -173,11 +173,13 @@ export class MessageAccumulator {
  */
 export async function accumulateMessage(
   events: AsyncIterable<AnyRecord>,
-  onText?: (text: string) => void
+  onText?: (text: string) => void,
+  onEvent?: (event: AnyRecord) => void
 ): Promise<AnyRecord> {
   const accumulator = new MessageAccumulator();
   for await (const event of events) {
     const text = accumulator.add(event);
+    onEvent?.(event);
     if (text && onText) onText(text);
   }
   return accumulator.finalMessage();

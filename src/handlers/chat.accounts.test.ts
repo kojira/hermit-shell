@@ -122,11 +122,14 @@ const ok = (res: ServerResponse) => { res.setHeader("content-type", "text/event-
 for (const stream of [false, true]) for (const tools of [false, true]) {
   test(`pool quota switches once before open and preserves request: stream=${stream}, tools=${tools}`, async t => {
     const h = await poolHarness(t, (req, res) => req.headers.authorization?.endsWith("first") ? reject(res) : ok(res));
+    const read = captureDiagnostics(t);
     const r = await h.chat(stream, tools); assert.equal(r.status, 200); assert.match(await r.text(), /hello/);
+    assert.equal(read().outcome, "completed");
     assert.deepEqual(h.attempts.map(a => a.token), ["Bearer sk-ant-oat01-first", "Bearer sk-ant-oat01-second"]);
     assert.deepEqual(h.attempts[0].body, h.attempts[1].body);
     assert.equal(h.store.view().accounts[0].observed.state, "exhausted");
     await (await h.chat(stream, tools)).text();
+    assert.equal(read().upstreamTextLength, 5);
     assert.deepEqual(h.attempts.map(a => a.token), ["Bearer sk-ant-oat01-first", "Bearer sk-ant-oat01-second", "Bearer sk-ant-oat01-first", "Bearer sk-ant-oat01-second"]);
   });
 }
@@ -213,10 +216,12 @@ for (const stream of [false, true]) test(`pool disconnect aborts pre-open withou
   const started = new Promise<void>(r => entered = r), ended = new Promise<void>(r => closed = r);
   const h = await poolHarness(t, (_req, res) => { res.on("close", closed); entered(); });
   const controller = new AbortController();
+  const read = captureDiagnostics(t);
   const pending = h.chat(stream, false, controller.signal);
   const aborted = assert.rejects(pending, { name: "AbortError" });
   await started; controller.abort(); await aborted;
   await Promise.race([ended, new Promise((_, reject) => { const timer = setTimeout(() => reject(new Error("upstream not aborted")), 2000); ended.then(() => clearTimeout(timer)); })]);
+  assert.equal(read().outcome, "disconnected");
   assert.equal(h.attempts.length, 1);
 });
 test("pool API key precedence is explicit and prevents activation without changing stored pool", async t => {
@@ -242,3 +247,167 @@ for (const stream of [false, true]) {
     assert.equal(body.error.type, "invalid_request_error");
   });
 }
+
+function captureDiagnostics(t: TestContext) {
+  const lines: string[] = [];
+  for (const method of ["info", "error", "log", "warn"] as const) {
+    t.mock.method(console, method, (...args: unknown[]) => lines.push(JSON.stringify(args)));
+  }
+  return () => {
+    assert.equal(lines.length, 1);
+    const line = lines.pop()!;
+    assert.doesNotMatch(line, /SECRET|sk-ant|Bearer|arguments|tool_call_id|fixture/);
+    const args = JSON.parse(line);
+    assert.equal(args.length, 1);
+    assert.doesNotMatch(args[0], /[\r\n]/);
+    const record = JSON.parse(args[0]);
+    assert.equal(record.event, "chat_response");
+    assert.equal(record.failed, record.outcome === "error");
+    assert.equal(new Date(record.timestamp).toISOString(), record.timestamp);
+    return record;
+  };
+}
+
+for (const pool of [true, false]) test(`chat response metadata only, pool=${pool}`, async t => {
+  let fixture = "";
+  const h = await poolHarness(t, (_req, res) => {
+    if (!fixture) {
+      res.writeHead(400, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { type: "invalid_request_error", message: "SECRET raw error" } }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(fixture);
+  });
+  if (!pool) assert.equal((await h.mutate({ action: "mode", mode: "legacy" })).status, 200);
+  const read = captureDiagnostics(t);
+  const fn = { name: "SECRET_tool", arguments: '{"key":"SECRET"}' };
+  const prior = [
+    { role: "assistant", content: "SECRET prior", tool_calls: [{ id: "SECRET_id", type: "function", function: fn }] },
+    { role: "tool", tool_call_id: "SECRET_id", content: "SECRET result" },
+  ];
+  const user = { role: "user", content: "SECRET prompt" };
+  for (const stream of [false, true]) {
+    for (const scenario of ["empty", "text", "tool", "mixed", "followup", "unconverted"]) {
+      const mixed = scenario === "mixed" || scenario === "followup";
+      const text = mixed || scenario === "text" ? "SECRET text" : "";
+      const tool = mixed || scenario === "tool" || scenario === "unconverted";
+      const tools = tool && scenario !== "unconverted";
+      const stop = tool ? "tool_use" : text ? "max_tokens" : "SECRET_stop";
+      fixture = event({ type: "message_start", message: { content: [], usage: { output_tokens: 0 } } }) +
+        (text ? event({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }) +
+          event({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text } }) +
+          event({ type: "content_block_stop", index: 0 }) : "") +
+        (tool ? event({ type: "content_block_start", index: text ? 1 : 0, content_block: {
+          type: "tool_use", name: fn.name, id: "SECRET_call", input: { key: "SECRET" },
+        } }) + event({ type: "content_block_stop", index: text ? 1 : 0 }) : "") +
+        event({ type: "message_delta", delta: { stop_reason: stop, stop_sequence: "SECRET" }, usage: { output_tokens: 7 } }) +
+        event({ type: "message_stop" });
+      const model = text ? "claude-sonnet-4-6" : "claude-opus-5-SECRET\n";
+      const response = await h.post("/v1/chat/completions", {
+        model, stream, temperature: 0.2,
+        messages: [user, ...(mixed ? prior : []), ...(scenario === "followup" ? [user] : [])],
+        ...(tools ? { tools: [{ type: "function", function: { name: fn.name, parameters: { type: "object" } } }] } : {}),
+      });
+      const body = await response.text();
+      assert.equal(response.status, 200);
+      if (stream) assert.match(body, /\[DONE\]/);
+      if (text) assert.match(body, /SECRET text/);
+      if (tools) assert.match(body, /SECRET_call/);
+      const { timestamp, ...record } = read();
+      assert.deepEqual(record, {
+        event: "chat_response", model: text ? model : "unknown", stream, pool,
+        priorMixedAssistant: mixed, userAfterToolResults: scenario === "followup",
+        upstreamTextLength: text.length, convertedTextLength: text.length,
+        upstreamToolCount: Number(tool), convertedToolCount: Number(tools),
+        stopReason: scenario === "empty" ? "unknown" : stop,
+        finishReason: tools ? "tool_calls" : text ? "length" : "stop",
+        outputTokens: 7, failed: false, outcome: "completed",
+      });
+    }
+    fixture = "";
+    await (await h.chat(stream)).text();
+    assert.equal(read().outcome, "error");
+  }
+});
+
+test("Bonsai passthrough observes OpenAI metadata without changing JSON or SSE", async t => {
+  const content = "SECRET text";
+  const message = { content, tool_calls: [{ id: "SECRET_id", function: { arguments: "SECRET" } }] };
+  const usage = { completion_tokens: 3 };
+  const json = { choices: [{ message, finish_reason: "tool_calls" }], usage };
+  const chunk = { choices: [{ delta: message, finish_reason: "tool_calls" }], usage };
+  const partial = `data: ${JSON.stringify(chunk)}\n\n`;
+  let sse = partial + "data: [DONE]\n\n";
+  const h = await poolHarness(t, (_req, res, body) => {
+    res.writeHead(200, { "content-type": body.stream ? "text/event-stream" : "application/json" });
+    res.end(body.stream ? sse : JSON.stringify(json));
+  });
+  const saved = process.env.BONSAI_URL;
+  process.env.BONSAI_URL = process.env.ANTHROPIC_BASE_URL;
+  t.after(() => { if (saved === undefined) delete process.env.BONSAI_URL; else process.env.BONSAI_URL = saved; });
+  const read = captureDiagnostics(t);
+  for (const stream of [false, true]) {
+    const response = await h.post("/v1/chat/completions", { model: "bonsai", messages: [], stream });
+    assert.equal(await response.text(), stream ? sse : JSON.stringify(json));
+    const record = read();
+    assert.equal(record.upstreamTextLength, content.length);
+    assert.equal(record.convertedToolCount, 1);
+    assert.equal(record.outputTokens, 3);
+    assert.equal(record.finishReason, "tool_calls");
+    assert.equal(record.outcome, "completed");
+  }
+  sse = partial;
+  const response = await h.post("/v1/chat/completions", { model: "bonsai", messages: [], stream: true });
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), partial);
+  assert.equal(read().outcome, "error");
+});
+
+test("history flags use only the latest assistant and its following tool results", async t => {
+  const h = await poolHarness(t, (_req, res) => ok(res));
+  const read = captureDiagnostics(t);
+  const user = { role: "user", content: "SECRET prompt" };
+  const assistant = { role: "assistant", content: "SECRET reply" };
+  const fn = { name: "SECRET_tool", arguments: "{}" };
+  const mixed = { ...assistant, tool_calls: [{ id: "SECRET_id", type: "function", function: fn }] };
+  const tool = { role: "tool", tool_call_id: "SECRET_id", content: "SECRET result" };
+  const system = { role: "system", content: "SECRET system" };
+  const stale = [user, mixed, tool, user];
+  for (const [tail, priorMixedAssistant, userAfterToolResults] of [
+    [[assistant, user], false, false],
+    [[mixed, tool], true, false],
+    [[{ ...mixed, content: null }, tool, user], false, true],
+    [[mixed, tool, system, user], true, true],
+  ] as const) {
+    const response = await h.post("/v1/chat/completions", {
+      model: "claude-sonnet-4-6", messages: [...stale, ...tail],
+      tools: [{ type: "function", function: { name: fn.name, parameters: { type: "object" } } }],
+    });
+    assert.equal(response.status, 200);
+    await response.text();
+    const record = read();
+    assert.equal(record.priorMixedAssistant, priorMixedAssistant);
+    assert.equal(record.userAfterToolResults, userAfterToolResults);
+  }
+});
+
+for (const pool of [true, false]) test(`clean EOF without message_stop is an error for SSE and aggregation, pool=${pool}`, async t => {
+  const h = await poolHarness(t, (_req, res) => {
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.end(success.replace(event({ type: "message_stop" }), ""));
+  });
+  if (!pool) assert.equal((await h.mutate({ action: "mode", mode: "legacy" })).status, 200);
+  const read = captureDiagnostics(t);
+  for (const stream of [false, true]) {
+    const response = await h.chat(stream);
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    if (stream) assert.match(body, /hello[\s\S]*\[DONE\]/);
+    else assert.equal(JSON.parse(body).choices[0].message.content, "hello");
+    const record = read();
+    assert.equal(record.outcome, "error");
+    assert.equal(record.stopReason, "end_turn");
+    assert.equal(record.convertedTextLength, 5);
+  }
+});
