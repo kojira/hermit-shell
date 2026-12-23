@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
+import type { ClientOptions } from "@anthropic-ai/sdk";
 
 export type AuthResult =
   | { method: "env-api-key"; apiKey: string }
@@ -31,6 +32,8 @@ export function getAnthropicAuthToken(): string | null {
   return null;
 }
 
+export const CLAUDE_CLI_USER_AGENT = "claude-cli/2.1.321";
+
 const BASE_BETA = "fine-grained-tool-streaming-2025-05-14";
 const OAUTH_BETA = `claude-code-20250219,oauth-2025-04-20,${BASE_BETA},interleaved-thinking-2025-05-14`;
 
@@ -40,33 +43,37 @@ const OAUTH_BETA = `claude-code-20250219,oauth-2025-04-20,${BASE_BETA},interleav
  * ——検証で通した組み立てと本番の組み立てがズレて「検証は通ったのに本番で失敗」を
  * 起こさないため。
  */
-function buildAuthTokenClient(authToken: string) {
+export function buildAuthTokenClient(authToken: string, options: Pick<ClientOptions, "fetch" | "maxRetries"> = {}) {
   const Anthropic = require("@anthropic-ai/sdk");
   return new Anthropic.default({
+    ...options,
     authToken,
+    apiKey: null,
     defaultHeaders: {
       "anthropic-beta": OAUTH_BETA,
-      "user-agent": "claude-cli/2.1.62",
+      "user-agent": CLAUDE_CLI_USER_AGENT,
       "x-app": "cli",
     },
   });
 }
 
-export function createAnthropicClient() {
+export function createAnthropicClient(options: Pick<ClientOptions, "fetch"> = {}) {
   const Anthropic = require("@anthropic-ai/sdk");
   const auth = resolveAuth();
 
   switch (auth.method) {
     case "env-api-key":
       return new Anthropic.default({
+        ...options,
         apiKey: auth.apiKey,
         defaultHeaders: { "anthropic-beta": BASE_BETA },
       });
     case "env-auth-token":
-      return buildAuthTokenClient(auth.authToken);
+      return buildAuthTokenClient(auth.authToken, options);
     case "none":
     default:
       return new Anthropic.default({
+        ...options,
         defaultHeaders: { "anthropic-beta": BASE_BETA },
       });
   }

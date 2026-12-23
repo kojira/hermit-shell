@@ -1,8 +1,12 @@
+import { Diagnostics, observeBonsai, responseDiagnostics } from "../utils/response_diagnostics";
 import { Request, Response } from "express";
+import { AccountError, getAccountStore } from "../utils/accounts";
+import { getAccountRouter, PoolUnavailableError } from "../utils/account_router";
 import { createAnthropicClient, resolveAuth } from "../utils/auth";
 import {
   convertRequest,
   convertResponse,
+  resolveMaxTokens,
   resolveTemperature,
   OpenAIChatRequest,
 } from "../utils/convert";
@@ -14,7 +18,15 @@ import {
   createUsageChunk,
   sendDone,
   createStreamContext,
+  StreamContext,
 } from "../utils/stream";
+import { accumulateMessage } from "../utils/message_accumulator";
+import {
+  fetchWithoutRateLimitRetries,
+  isRateLimitError,
+  rateLimitErrorBody,
+  rateLimitRetryAfter,
+} from "../utils/rate_limit";
 import {
   openaiToolsToAnthropic,
   openaiMessagesToAnthropic,
@@ -38,7 +50,8 @@ function getBonsaiUrl(): string {
 
 async function handleBonsaiNonStreaming(
   req: Request,
-  res: Response
+  res: Response,
+  diagnostics: Diagnostics
 ): Promise<void> {
   const url = `${getBonsaiUrl()}/v1/chat/completions`;
   let response: globalThis.Response;
@@ -60,12 +73,14 @@ async function handleBonsaiNonStreaming(
     return;
   }
   const data = await response.json();
+  if (response.ok) diagnostics.passthrough(data);
   res.status(response.status).json(data);
 }
 
 async function handleBonsaiStreaming(
   req: Request,
-  res: Response
+  res: Response,
+  diagnostics: Diagnostics
 ): Promise<void> {
   const url = `${getBonsaiUrl()}/v1/chat/completions`;
   let response: globalThis.Response;
@@ -110,15 +125,19 @@ async function handleBonsaiStreaming(
     return;
   }
 
+  const { observe, eof } = observeBonsai(diagnostics);
   const decoder = new TextDecoder();
   try {
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-      res.write(decoder.decode(value, { stream: true }));
+      const chunk = decoder.decode(value, { stream: true });
+      res.write(chunk);
+      observe(chunk);
     }
-  } catch (error) {
-    console.error("Bonsai stream error:", error);
+    eof();
+  } catch {
+    diagnostics.fields.failed = true;
   } finally {
     res.end();
   }
@@ -149,7 +168,7 @@ let client: ReturnType<typeof createAnthropicClient> | null = null;
 
 function getClient() {
   if (!client) {
-    client = createAnthropicClient();
+    client = createAnthropicClient({ fetch: fetchWithoutRateLimitRetries });
   }
   return client;
 }
@@ -175,7 +194,7 @@ function hasTools(body: any): boolean {
  * tools付きリクエストをAnthropicフォーマットに変換する。
  * convertRequest (変更不可) はtoolsを扱わないため、このパスで補完。
  */
-function buildAnthropicRequestWithTools(
+export function buildAnthropicRequestWithTools(
   body: any,
   authToken?: string
 ): Record<string, unknown> {
@@ -201,7 +220,7 @@ function buildAnthropicRequestWithTools(
   const req: Record<string, unknown> = {
     model: body.model,
     messages: anthropicMessages,
-    max_tokens: body.max_tokens ?? 4096,
+    max_tokens: resolveMaxTokens(body),
     tools: anthropicTools,
   };
 
@@ -220,6 +239,8 @@ export async function handleChatCompletions(
   req: Request,
   res: Response
 ): Promise<void> {
+  const bonsai = isBonsaiModel(req.body?.model);
+  const diagnostics = responseDiagnostics(res, req.body, bonsai);
   try {
     const body = req.body as OpenAIChatRequest & { tools?: OpenAITool[] };
 
@@ -248,11 +269,11 @@ export async function handleChatCompletions(
     }
 
     // Bonsai モデルの場合はローカルサーバーに転送
-    if (isBonsaiModel(body.model)) {
+    if (bonsai) {
       if (body.stream) {
-        await handleBonsaiStreaming(req, res);
+        await handleBonsaiStreaming(req, res, diagnostics);
       } else {
-        await handleBonsaiNonStreaming(req, res);
+        await handleBonsaiNonStreaming(req, res, diagnostics);
       }
       return;
     }
@@ -263,6 +284,13 @@ export async function handleChatCompletions(
       return;
     }
 
+    const store = getAccountStore();
+    const pool = store.isPool();
+    diagnostics.fields.pool = pool;
+    if (pool) {
+      await handlePoolChat(res, diagnostics, body, getAccountRouter(store));
+      return;
+    }
     const auth = resolveAuth();
     const authToken =
       "apiKey" in auth
@@ -279,23 +307,28 @@ export async function handleChatCompletions(
       const anthropicReq = buildAnthropicRequestWithTools(body, authToken);
       ensureDefaultCacheControl(anthropicReq);
       if (body.stream) {
-        await handleStreamingWithTools(res, anthropicReq, requestedModel, includeUsage);
+        await handleStreamingWithTools(res, diagnostics, anthropicReq, requestedModel, includeUsage);
       } else {
-        await handleNonStreamingWithTools(res, anthropicReq, requestedModel);
+        await handleNonStreamingWithTools(res, diagnostics, anthropicReq, requestedModel);
       }
     } else {
       // 通常パス: 既存のconvertRequestを使う
       const anthropicReq = convertRequest(body, authToken);
       ensureDefaultCacheControl(anthropicReq);
       if (body.stream) {
-        await handleStreaming(res, anthropicReq, requestedModel, includeUsage);
+        await handleStreaming(res, diagnostics, anthropicReq, requestedModel, includeUsage);
       } else {
-        await handleNonStreaming(res, anthropicReq, requestedModel);
+        await handleNonStreaming(res, diagnostics, anthropicReq, requestedModel);
       }
     }
   } catch (error: any) {
-    console.error("Chat completion error:", error);
+    if (error instanceof AccountError) {
+      res.status(error.status).json({ error: { message: error.code, code: error.code, type: "api_error" } });
+      return;
+    }
+    diagnostics.fields.failed = true;
 
+    if (sendRateLimitResponse(res, error)) return;
     const status = error.status || error.statusCode || 500;
     const message = error.message || "Internal server error";
 
@@ -310,89 +343,172 @@ export async function handleChatCompletions(
   }
 }
 
-async function handleNonStreaming(
-  res: Response,
-  anthropicReq: any,
-  requestedModel: string
-): Promise<void> {
-  const { stream: _stream, ...params } = anthropicReq;
-  // クライアントには非ストリーミングの単一応答を返すが、Anthropic へは内部でストリーミング
-  // として呼び、最終メッセージを集約する。SDK 0.80 は非ストリーミングで max_tokens が大きいと
-  // calculateNonstreamingTimeout のガードにより
-  // "Streaming is required for operations that may take longer than 10 minutes" を投げる
-  // （#676 で opus-5 の max_tokens が 128000 になり顕在化）。messages.stream() 経路には
-  // このガードが無いため回避できる。集約中のエラーは finalMessage() が reject し、
-  // 呼び出し側の try/catch が 500 として正直に返す（握り潰して部分応答を返さない）。
-  const finalMsg = await getClient().messages.stream(params).finalMessage();
-  const openaiResponse = convertResponse(finalMsg, requestedModel);
-  res.json(openaiResponse);
+function sendRateLimitResponse(res: Response, error: unknown): boolean {
+  if (!isRateLimitError(error)) return false;
+  if (res.headersSent) {
+    res.write(`data: ${JSON.stringify({ error: { ...rateLimitErrorBody(), status: 429 } })}\n\n`);
+    sendDone(res);
+  } else {
+    const retryAfter = rateLimitRetryAfter(error);
+    if (retryAfter !== undefined) res.setHeader("Retry-After", retryAfter);
+    res.status(429).json({ error: rateLimitErrorBody() });
+  }
+  return true;
 }
 
 /**
- * tools付き非ストリーミングレスポンス処理。
- * tool_use ブロックをOpenAI tool_calls形式に変換して返す。
- * handleNonStreaming と同じ理由で、内部はストリーミングで呼んで最終メッセージを集約する。
+ * Anthropic へストリーミングで要求し、生イベントから最終メッセージを組み立てる。
+ * SDK の MessageStream は tool 引数を受信中に逐次 parse し、生の制御文字で例外を
+ * 出して応答全体を失うため使わない（accumulateMessage はブロック完了時に一度だけ解釈）。
+ * 非ストリーミング応答も同じ経路で集約する（SDK 0.80 の10分ガード回避も兼ねる）。
  */
+async function streamMessage(
+  diagnostics: Diagnostics,
+  params: Record<string, unknown>,
+  signal?: AbortSignal,
+  onText?: (text: string) => void,
+  onOpen?: () => void,
+  selectedClient = getClient()
+): Promise<any> {
+  const { stream: _stream, ...rest } = params;
+  const events = await selectedClient.messages.create(
+    { ...(rest as any), stream: true },
+    signal ? { signal } : undefined
+  );
+  onOpen?.();
+  const message = await accumulateMessage(events as any, onText, diagnostics.upstream);
+  diagnostics.anthropicEOF();
+  return message;
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    error instanceof Error &&
+    (error.name === "APIUserAbortError" || error.name === "AbortError")
+  );
+}
+
+const refusalError = {
+  message: "Claudeが応答を拒否しました。",
+  type: "invalid_request_error",
+  code: "refusal",
+  param: null,
+  retryable: false,
+};
+
+function sendConverted(res: Response, diagnostics: Diagnostics, message: any, model: string, tools: boolean) {
+  // Refusal takes precedence over tool_use blocks, even in a mixed response.
+  if (message.stop_reason === "refusal") {
+    diagnostics.fields.failed = true;
+    const partialText = message.content
+      .map((block: any) => block.type === "text" && typeof block.text === "string" ? block.text : "")
+      .join("");
+    diagnostics.fields.convertedTextLength = partialText.length;
+    res.status(400).json({ error: { ...refusalError, partial_text: partialText } });
+    return;
+  }
+  const convert = tools ? convertResponseWithTools : convertResponse;
+  const response = convert(message, model);
+  diagnostics.converted(response.choices[0]);
+  res.json(response);
+}
+
+async function handleNonStreaming(
+  res: Response,
+  diagnostics: Diagnostics,
+  anthropicReq: any,
+  requestedModel: string
+): Promise<void> {
+  // 集約中のエラーは呼び出し側の try/catch が 500 として正直に返す（部分応答を返さない）。
+  const finalMsg = await streamMessage(diagnostics, anthropicReq);
+  sendConverted(res, diagnostics, finalMsg, requestedModel, false);
+}
+
+/** tools付き非ストリーミング。tool_use を OpenAI tool_calls 形式に変換して返す。 */
 async function handleNonStreamingWithTools(
   res: Response,
+  diagnostics: Diagnostics,
   anthropicReq: Record<string, unknown>,
   requestedModel: string
 ): Promise<void> {
-  const finalMsg = await getClient()
-    .messages.stream(anthropicReq as any)
-    .finalMessage();
-  const openaiResponse = convertResponseWithTools(finalMsg, requestedModel);
-  res.json(openaiResponse);
+  const finalMsg = await streamMessage(diagnostics, anthropicReq);
+  sendConverted(res, diagnostics, finalMsg, requestedModel, true);
 }
 
-async function handleStreaming(
+/**
+ * SSE 応答の共通処理。text はリアルタイムで流し、最終メッセージで finish を送る。
+ * クライアント切断時は上流を abort し、その abort は正常系として静かに終える（issue #3）。
+ */
+type MessageExecution = (signal?: AbortSignal, onText?: (text: string) => void, onOpen?: () => void) => Promise<any>;
+
+async function runSseStream(
   res: Response,
-  anthropicReq: any,
+  diagnostics: Diagnostics,
+  anthropicReq: Record<string, unknown>,
   requestedModel: string,
-  includeUsage: boolean = false
+  includeUsage: boolean,
+  writeFinal: (ctx: StreamContext, finalMsg: any) => void,
+  execute?: MessageExecution
 ): Promise<void> {
-  const { stream: _stream, ...params } = anthropicReq;
   const ctx = createStreamContext(requestedModel);
+  const openSSE = () => {
+    if (res.destroyed || res.writableEnded) return;
+    initSSE(res);
+    res.write(createInitialChunk(ctx.id, ctx.model, ctx.created));
+  };
 
-  initSSE(res);
-  res.write(createInitialChunk(ctx.id, ctx.model, ctx.created));
+  const controller = new AbortController();
+  res.on("close", () => controller.abort());
 
-  const stream = getClient().messages.stream(params);
-
-  // クライアント切断時の abort は SDK 内部の promise を APIUserAbortError で reject する。
-  // 観測しないと unhandledRejection でプロセスごと落ちる（issue #3・2026-08-17 の本番クラッシュ）。
-  // abort は「切断済みで返す相手がいない」正常系なので静かに終え、それ以外はログに出す。
-  stream.done().catch((error: unknown) => {
-    if (error instanceof Error && error.name === "APIUserAbortError") {
+  try {
+    const finalMsg = await (execute ?? ((signal, onText, onOpen) => streamMessage(diagnostics, anthropicReq, signal, onText, onOpen)))(controller.signal, (text) => {
+      if (!res.writableEnded) {
+        res.write(createStreamChunk(ctx.id, ctx.model, ctx.created, text));
+        if (typeof text === "string") diagnostics.fields.convertedTextLength += text.length;
+      }
+    }, openSSE);
+    // 切断時 SDK の反復は静かに終わり部分メッセージが返るため、書き込まずに終える。
+    if (controller.signal.aborted || res.writableEnded) return;
+    if (finalMsg.stop_reason === "refusal") {
+      // Text deltas have already been delivered; never flush buffered tool calls.
+      diagnostics.fields.failed = true;
+      res.write(`data: ${JSON.stringify({ error: { ...refusalError, status: 400 } })}\n\n`);
+      sendDone(res);
       return;
     }
-    console.error("Stream terminated with error:", error);
-  });
-
-  stream.on("text", (text: string) => {
-    res.write(createStreamChunk(ctx.id, ctx.model, ctx.created, text));
-  });
-
-  stream.on("finalMessage", (finalMsg: any) => {
-    const finishReason = finalMsg.stop_reason === "max_tokens" ? "length" : "stop";
-    res.write(createFinalChunk(ctx.id, ctx.model, ctx.created, finishReason, finalMsg));
+    writeFinal(ctx, finalMsg);
     if (includeUsage && finalMsg.usage) {
       res.write(createUsageChunk(ctx.id, ctx.model, ctx.created, finalMsg.usage));
     }
     sendDone(res);
-  });
+  } catch (error: unknown) {
+    if (controller.signal.aborted || isAbortError(error)) return;
+    diagnostics.fields.failed = true;
+    if (execute && !res.headersSent) { sendPoolError(res, error); return; }
 
-  stream.on("error", (error: Error) => {
-    console.error("Stream error:", error);
-    res.write(
-      `data: ${JSON.stringify({ error: { message: error.message, type: "api_error" } })}\n\n`
-    );
+    if (res.writableEnded) return;
+    if (sendRateLimitResponse(res, error)) return;
+    // Keep the existing HTTP200/generic SSE error contract for non-rate-limit failures.
+    if (!res.headersSent) openSSE();
+    const message = execute ? "Upstream request failed" : error instanceof Error ? error.message : String(error);
+    res.write(`data: ${JSON.stringify({ error: { message, type: "api_error" } })}\n\n`);
     sendDone(res);
-  });
+  }
+}
 
-  res.on("close", () => {
-    stream.abort();
-  });
+async function handleStreaming(
+  res: Response,
+  diagnostics: Diagnostics,
+  anthropicReq: any,
+  requestedModel: string,
+  includeUsage: boolean = false,
+  execute?: MessageExecution
+): Promise<void> {
+  await runSseStream(res, diagnostics, anthropicReq, requestedModel, includeUsage, (ctx, finalMsg) => {
+    const finishReason = finalMsg.stop_reason === "max_tokens" ? "length" : "stop";
+    res.write(createFinalChunk(ctx.id, ctx.model, ctx.created, finishReason, finalMsg));
+    diagnostics.fields.finishReason = finishReason;
+  }, execute);
 }
 
 /**
@@ -402,35 +518,14 @@ async function handleStreaming(
  */
 async function handleStreamingWithTools(
   res: Response,
+  diagnostics: Diagnostics,
   anthropicReq: Record<string, unknown>,
   requestedModel: string,
-  includeUsage: boolean = false
+  includeUsage: boolean = false,
+  execute?: MessageExecution
 ): Promise<void> {
-  const ctx = createStreamContext(requestedModel);
-
-  initSSE(res);
-  res.write(createInitialChunk(ctx.id, ctx.model, ctx.created));
-
-  const stream = getClient().messages.stream(anthropicReq as any);
-
-  // クライアント切断時の abort を観測する（issue #3。handleStreaming と同じ理由）。
-  stream.done().catch((error: unknown) => {
-    if (error instanceof Error && error.name === "APIUserAbortError") {
-      return;
-    }
-    console.error("Stream terminated with error:", error);
-  });
-
-  // テキスト部分はリアルタイムでストリーム
-  stream.on("text", (text: string) => {
-    res.write(createStreamChunk(ctx.id, ctx.model, ctx.created, text));
-  });
-
-  stream.on("finalMessage", (finalMsg: any) => {
-    // tool_callsが含まれている場合は最終メッセージをDeltaとして送信
-    const toolCalls = (finalMsg.content ?? []).filter(
-      (c: any) => c.type === "tool_use"
-    );
+  await runSseStream(res, diagnostics, anthropicReq, requestedModel, includeUsage, (ctx, finalMsg) => {
+    const toolCalls = (finalMsg.content ?? []).filter((c: any) => c.type === "tool_use");
     if (toolCalls.length > 0) {
       const toolCallsFormatted = toolCalls.map((tc: any, idx: number) => ({
         index: idx,
@@ -438,8 +533,7 @@ async function handleStreamingWithTools(
         type: "function" as const,
         function: {
           name: tc.name,
-          arguments:
-            typeof tc.input === "string" ? tc.input : JSON.stringify(tc.input),
+          arguments: typeof tc.input === "string" ? tc.input : JSON.stringify(tc.input),
         },
       }));
       const delta = JSON.stringify({
@@ -450,37 +544,71 @@ async function handleStreamingWithTools(
         choices: [
           {
             index: 0,
-            delta: {
-              role: "assistant",
-              content: null,
-              tool_calls: toolCallsFormatted,
-            },
+            delta: { role: "assistant", content: null, tool_calls: toolCallsFormatted },
             finish_reason: "tool_calls",
           },
         ],
       });
       res.write(`data: ${delta}\n\n`);
+      diagnostics.fields.convertedToolCount = toolCallsFormatted.length;
     }
-    // Anthropicメタデータ付き最終チャンクを送信
-    const finishReason = toolCalls.length > 0 || finalMsg.stop_reason === "tool_use"
-      ? "tool_calls"
-      : finalMsg.stop_reason === "max_tokens" ? "length" : "stop";
+    const finishReason =
+      toolCalls.length > 0 || finalMsg.stop_reason === "tool_use"
+        ? "tool_calls"
+        : finalMsg.stop_reason === "max_tokens"
+        ? "length"
+        : "stop";
     res.write(createFinalChunk(ctx.id, ctx.model, ctx.created, finishReason, finalMsg));
-    if (includeUsage && finalMsg.usage) {
-      res.write(createUsageChunk(ctx.id, ctx.model, ctx.created, finalMsg.usage));
+    diagnostics.fields.finishReason = finishReason;
+  }, execute);
+}
+
+
+function sendPoolError(res: Response, error: any): void {
+  if (error instanceof PoolUnavailableError || error instanceof AccountError) {
+    if (error instanceof PoolUnavailableError && error.retryAfter) res.setHeader("Retry-After", error.retryAfter);
+    const exhausted = error.code === "all_accounts_exhausted";
+    res.status(error.status).json({ error: { message: error.code, type: exhausted ? "rate_limit_error" : "api_error", code: exhausted ? "rate_limit_exceeded" : error.code, reason: error.code, param: null } });
+    return;
+  }
+  if (sendRateLimitResponse(res, error)) return;
+  const upstreamStatus = error?.status;
+  const timeout = error?.name === "APIConnectionTimeoutError";
+  const status = timeout ? 504 : !upstreamStatus || upstreamStatus === 401 || upstreamStatus >= 500 ? 503 : upstreamStatus;
+  // A request error (4xx other than auth) is about the request, not the account: pass Anthropic's
+  // message through so the client can act on it (e.g. "prompt is too long" triggers compaction).
+  const requestError = status >= 400 && status < 500 && upstreamStatus !== 401 && !timeout;
+  const upstreamMessage = requestError ? error?.error?.error?.message : undefined;
+  res.status(status).json({
+    error: {
+      message: typeof upstreamMessage === "string" && upstreamMessage ? upstreamMessage : "Upstream request failed",
+      type: requestError ? (error?.error?.error?.type ?? "invalid_request_error") : "api_error",
+      code: upstreamStatus === 401 ? "credentials_unavailable" : "upstream_error",
+      param: null,
+    },
+  });
+}
+
+async function handlePoolChat(res: Response, diagnostics: Diagnostics, body: OpenAIChatRequest & { tools?: OpenAITool[] }, router: ReturnType<typeof getAccountRouter>) {
+  const execute: MessageExecution = (signal, onText, onOpen) => router.run(signal, async (client, token, opened) => {
+    const params = hasTools(body) ? buildAnthropicRequestWithTools(body, token) : convertRequest(body, token);
+    ensureDefaultCacheControl(params);
+    return streamMessage(diagnostics, { ...params }, signal, onText, () => { opened(); onOpen?.(); }, client);
+  });
+  if (body.stream) {
+    const handler = hasTools(body) ? handleStreamingWithTools : handleStreaming;
+    await handler(res, diagnostics, {}, body.model, (body as any).stream_options?.include_usage === true, execute);
+    return;
+  }
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  res.on("close", abort);
+  try {
+    const message = await execute(controller.signal);
+    if (!controller.signal.aborted && !res.writableEnded) {
+      sendConverted(res, diagnostics, message, body.model, hasTools(body));
     }
-    sendDone(res);
-  });
-
-  stream.on("error", (error: Error) => {
-    console.error("Stream error:", error);
-    res.write(
-      `data: ${JSON.stringify({ error: { message: error.message, type: "api_error" } })}\n\n`
-    );
-    sendDone(res);
-  });
-
-  res.on("close", () => {
-    stream.abort();
-  });
+  } catch (error) {
+    if (!controller.signal.aborted && !res.writableEnded) sendPoolError(res, error);
+  } finally { res.off("close", abort); }
 }

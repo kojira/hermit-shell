@@ -6,6 +6,7 @@ import {
   applyCodexEvent,
   aggregateToOpenAIResponse,
   buildCodexRequestBody,
+  openAIUsage,
   promptCacheKey,
   codexFinishReason,
   createAggregate,
@@ -16,7 +17,6 @@ import {
   initSSE,
   createStreamChunk,
   createInitialChunk,
-  createUsageChunk,
   sendDone,
   createStreamContext,
 } from "../utils/stream";
@@ -268,13 +268,16 @@ async function pipeStreaming(
 
   res.write(createStreamChunk(ctx.id, ctx.model, ctx.created, "", codexFinishReason(agg)));
   if (includeUsage && agg.usage) {
-    res.write(
-      createUsageChunk(ctx.id, ctx.model, ctx.created, {
-        input_tokens: agg.usage.prompt_tokens,
-        output_tokens: agg.usage.completion_tokens,
-        prompt_tokens_details: { cached_tokens: agg.usage.cached_tokens },
-      })
-    );
+    // createUsageChunk は Anthropic の数え方（input にキャッシュ分を含まない）なので使わない。
+    const chunk = {
+      id: ctx.id,
+      object: "chat.completion.chunk",
+      created: ctx.created,
+      model: ctx.model,
+      choices: [],
+      usage: openAIUsage(agg.usage),
+    };
+    res.write(`data: ${JSON.stringify(chunk)}\n\n`);
   }
   sendDone(res);
 }

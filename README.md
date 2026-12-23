@@ -28,29 +28,47 @@
 
 ## セットアップ
 
+[mise](https://mise.jdx.dev/) をインストールしてから、固定 Node **22.23.4** を使います。
+既存の pnpm と lockfile は変更しません。
+
 ```bash
-pnpm install   # npm install でも可
+mise trust
+mise install
+mise exec -- pnpm install --frozen-lockfile --ignore-scripts
+mise exec -- node --test scripts/node.integration.mjs
 ```
 
 ## 起動
 
 ```bash
 # 開発（ts-node）
-pnpm run dev
+mise exec -- pnpm run dev
 
 # ビルド後に実行
-pnpm run build
-pnpm start
+mise exec -- pnpm run build
+mise exec -- pnpm start
 
 # 常駐（nohup・.hermit.pid / .hermit.log を使う）
 ./start.sh
 ./stop.sh
 ```
 
+バックグラウンド起動は `./start.sh`。認証・HOST/PORT・ログ/PID の扱いは従来のままです。
+`start.sh` と `pnpm start` は `scripts/node.sh` でリポジトリの Node を選択し、子プロセスの
+PATH にも適用します。`mise` はサービスの明示 PATH に必要です。先に `mise install` を行い、
+未導入時は環境内の別 Node にフォールバックしません。
+
+pin の変更だけでは既存プロセスは更新されません。稼働環境の切替は別途承認された停止可能な
+時間帯に実施し、設定・認証・待受 HOST/PORT と検証済み JS を保持してください。
+この変更のためにアプリケーションの版まで同時更新する必要はありません。
+起動設定・旧 Node・旧成果物を退避し、処理を drain した後に切替え、実際にロードされた
+実行ファイルと `/health` を確認します。rollback は退避した設定・成果物へ戻しますが、
+脆弱な旧 Node への復帰は一時復旧でありセキュリティ更新の完了ではありません。
+
 デフォルトポートは `8765`。`PORT` 環境変数で変更可能。
 
 > ⚠️ サーバーは全インターフェースで listen する。`/setup` 系だけは接続元アドレスで
-> localhost 限定にしているが、`/v1/chat/completions` には認証が無いので、
+> 制限しているが（`/setup/codex/*` は localhost 限定）、`/v1/chat/completions` には認証が無いので、
 > 信頼できないネットワークに露出させないこと。
 
 ## テスト
@@ -98,13 +116,19 @@ pnpm test   # node:test + ts-node。外部 API へは一切アクセスしない
 |---|---|---|
 | `HERMIT_CODEX_AUTH_FILE` | `./.hermit-codex-auth.json` | 認証状態の保存先 |
 | `HERMIT_CODEX_BASE_URL` | `https://chatgpt.com/backend-api` | バックエンド URL（テスト用） |
-| `HERMIT_CODEX_REASONING_EFFORT` | `low` | `reasoning.effort`。`none` で送らない |
+| `HERMIT_CODEX_REASONING_EFFORT` | `low` | `reasoning.effort`。`none` で送らない。リクエストの `reasoning_effort` が優先 |
 | `HERMIT_CODEX_VERBOSITY` | `medium` | `text.verbosity` |
 | `HERMIT_CODEX_FORWARD_TEMPERATURE` | (無効) | `1` で temperature を素通し（既定は除去） |
 
 Codex 経路の変換仕様: `max_tokens` / `stop` / `temperature`（既定）はバックエンドが
 受け付けないため送らない。`stop` は非ストリーミング応答の集約後にプロキシ側で切り詰める。
 非ストリーミング要求もバックエンドへは常にストリーミングで送り、プロキシが集約する。
+
+プロンプトキャッシュ: リクエストの `prompt_cache_key`（英数字と `._:-`、64 文字まで）を
+バックエンドへ渡す。会話ごとに同じ値を送ると、前と同じ先頭部分が使い回されやすくなる。
+使われた量は `usage.prompt_tokens_details.cached_tokens` で返す（ストリーミングでは
+`stream_options.include_usage: true` が必要）。`system` はどの位置にあっても先頭の
+`instructions` にまとめるので、毎回変わる内容は `system` に入れないこと。
 
 ---
 
@@ -115,11 +139,43 @@ Codex 経路の変換仕様: `max_tokens` / `stop` / `temperature`（既定）�
 | `/health` | GET | ヘルスチェック |
 | `/v1/models` | GET | モデル一覧（静的。`gpt-*` は前方一致ルーティングなので未掲載 id も通る） |
 | `/v1/chat/completions` | POST | チャット補完（ストリーミング対応） |
-| `/setup` | GET | 認証設定ページ（localhost 限定） |
-| `/setup/token` | POST | Claude トークンの検証・適用（localhost 限定） |
+| `/setup` | GET | 認証設定ページ（下記のアクセス制限あり） |
+| `/setup/token` | POST | Claude トークンの検証・適用（同じ制限） |
 | `/setup/codex/start` | POST | Codex OAuth 開始（localhost 限定） |
 | `/setup/codex/finish` | POST | Codex OAuth 完了・貼り付け経路（localhost 限定） |
 | `/setup/codex/status` | GET | Codex 認証状態（localhost 限定） |
+
+### 複数契約の優先切替
+
+`/setup` の「契約の優先切替」で現在の単一Bearerを取り込み、追加先の名前を指定してブラウザ認証または手動トークン入力で登録します。検証要求は利用枠を消費する場合があります。一覧の上下移動で優先順を変え、「優先切替を有効にする」で適用します。登録数は可変です。
+
+明確な枠切れだけ次の契約へ切り替え、期限後の通常要求で回復を確認します。曖昧な429や応答開始後の失敗は切り替えません。「次回確認可能時刻」は復旧予定ではありません。環境APIキーは優先され、設定中はpoolの有効化を拒否します。
+
+構成は `.hermit-auth` と同じディレクトリの `.hermit-accounts.json`（0600）へ保存します。保存先は絶対パスの `HERMIT_ACCOUNTS_FILE` で変更できます。元の単一認証は保持され、「従来の単一認証へ戻す」で明示的に復帰できます。最後の契約を削除しても自動復帰しません。構成ファイル破損時は設定エラーとなり、復旧にはファイルを退避して従来の起動設定で再起動してください。
+
+### 認証設定ページ（`/setup`）へのアクセス
+
+`/setup` と配下の `/setup/*` は、ソケットの実接続元アドレスで制限します
+（`X-Forwarded-For` / `req.ip` は詐称できるため使いません）。
+
+- loopback（`127.0.0.1` / `::1`）は常に許可 — ローカル復旧経路を壊さないため。
+- それ以外は `HERMIT_SETUP_ALLOW_CIDR` に入っている場合だけ許可。既定値は
+  `100.64.0.0/10`（Tailscale の CGNAT 範囲）。IPv4 CIDR のみ解釈し、
+  解釈できない値や範囲外は 403（`{"error":"forbidden"}`）で拒否します。
+
+```bash
+# tailnet からそのまま開ける（コードやトークンは不要）
+open http://100.120.122.33:8765/setup
+
+# 許可範囲を変える（IPv4 CIDR）
+HERMIT_SETUP_ALLOW_CIDR=192.168.0.0/16 ./start.sh
+```
+
+トレードオフ: 許可 CIDR 内のピアは誰でも設定ページに到達できます。ページが出すのは
+**マスク済み**のトークンだけで、トークンの置き換えには Claude の認可完了
+（または Anthropic での検証成功）が必要です。Tailscale の端末には SSH 鍵も置かれて
+いるため、tailnet 内の侵害はホスト侵害と同等であり、この公開範囲は既存の tailnet の
+信頼境界を広げません。CIDR を tailnet より広げる場合はその前提が崩れる点に注意してください。
 
 ---
 

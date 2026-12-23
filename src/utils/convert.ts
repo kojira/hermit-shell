@@ -1,4 +1,5 @@
 import { v4 as uuidv4 } from "uuid";
+import { convertUsage } from "./usage";
 
 export function mapModel(model: string): string {
   return model;
@@ -8,24 +9,27 @@ export function mapModel(model: string): string {
 // Opus 5 系は temperature を送ると Anthropic が 400
 // "`temperature` is deprecated for this model." を返す（実測: claude-opus-5）。
 // dated variant (claude-opus-5-YYYYMMDD 等) も同じ family なので前方一致で判定する。
-// haiku / sonnet では temperature は有効なので対象にしない。
-const TEMPERATURE_UNSUPPORTED_PREFIXES = ["claude-opus-5"];
+// Sonnet 5.5 と Fable 5.2 も非デフォルトの temperature / top_p / top_k で 400 を返す（公式 docs）。
+// Opus 5.6 / Sonnet 5.6 は既定値でも 400 を返す（公式 migration guide）。Sonnet 5 系は
+// 5.5 以降すべて対象なので、5.5 より後の版も前方一致で拾う。
+// haiku と Sonnet 5.5 より前の sonnet では temperature は有効なので対象にしない。
+const TEMPERATURE_UNSUPPORTED_PREFIXES = [
+  "claude-opus-5",
+  "claude-sonnet-5-5",
+  "claude-sonnet-5-6",
+  "claude-fable-5",
+];
 
 export function modelSupportsTemperature(model: string): boolean {
   return !TEMPERATURE_UNSUPPORTED_PREFIXES.some((p) => model.startsWith(p));
 }
 
-// 付与すべき temperature を返す。非対応モデルでは undefined を返し、
-// 黙って落とさずログに残す。
 export function resolveTemperature(
   model: string,
   temperature: number | undefined
 ): number | undefined {
   if (temperature === undefined) return undefined;
   if (!modelSupportsTemperature(model)) {
-    console.log(
-      `[hermit-shell] モデル ${model} は temperature 非対応のため除去した (要求値: ${temperature})`
-    );
     return undefined;
   }
   return temperature;
@@ -45,6 +49,7 @@ export interface OpenAIChatRequest {
   model: string;
   messages: OpenAIMessage[];
   max_tokens?: number;
+  max_completion_tokens?: number;
   temperature?: number;
   stream?: boolean;
 }
@@ -58,6 +63,12 @@ export interface AnthropicRequest {
   stream?: boolean;
 }
 
+// Honor the legacy field when both are supplied, preserving existing callers.
+// Pi sends max_completion_tokens for OpenAI-compatible models by default.
+export function resolveMaxTokens(req: Pick<OpenAIChatRequest, "max_tokens" | "max_completion_tokens">): number {
+  return req.max_tokens ?? req.max_completion_tokens ?? 4096;
+}
+
 export function convertRequest(req: OpenAIChatRequest, apiKey?: string): AnthropicRequest {
   const systemMessages = req.messages.filter((m) => m.role === "system");
   const nonSystemMessages = req.messages.filter((m) => m.role !== "system");
@@ -68,7 +79,7 @@ export function convertRequest(req: OpenAIChatRequest, apiKey?: string): Anthrop
       role: m.role as "user" | "assistant",
       content: m.content,
     })),
-    max_tokens: req.max_tokens || 4096,
+    max_tokens: resolveMaxTokens(req),
   };
 
   const systemBlocks: Array<{type: string; text: string}> = [];
@@ -125,14 +136,7 @@ export function convertResponse(
         stop_sequence: anthropicResponse.stop_sequence ?? null,
       },
     ],
-    usage: {
-      ...anthropicResponse.usage,
-      prompt_tokens: anthropicResponse.usage?.input_tokens ?? 0,
-      completion_tokens: anthropicResponse.usage?.output_tokens ?? 0,
-      total_tokens:
-        (anthropicResponse.usage?.input_tokens ?? 0) +
-        (anthropicResponse.usage?.output_tokens ?? 0),
-    },
+    usage: convertUsage(anthropicResponse.usage),
   };
 }
 

@@ -477,6 +477,16 @@ export function truncateAtStop(content: string, stop: string | string[] | undefi
   return content;
 }
 
+/** OpenAI 形式の usage。prompt_tokens はキャッシュ分を含む。両方の返し方で同じ形にする。 */
+export function openAIUsage(usage: NonNullable<CodexAggregate["usage"]>) {
+  return {
+    prompt_tokens: usage.prompt_tokens,
+    completion_tokens: usage.completion_tokens,
+    total_tokens: usage.total_tokens,
+    prompt_tokens_details: { cached_tokens: usage.cached_tokens },
+  };
+}
+
 /** 集約結果 → OpenAI chat.completion（非ストリーミング応答）。 */
 export function aggregateToOpenAIResponse(
   agg: CodexAggregate,
@@ -522,11 +532,6 @@ export function aggregateToOpenAIResponse(
         finish_reason: codexFinishReason(agg),
       },
     ],
-    usage: {
-      prompt_tokens: usage.prompt_tokens,
-      completion_tokens: usage.completion_tokens,
-      total_tokens: usage.total_tokens,
-      prompt_tokens_details: { cached_tokens: usage.cached_tokens },
-    },
+    usage: openAIUsage(usage),
   };
 }
