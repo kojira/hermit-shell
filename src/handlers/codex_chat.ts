@@ -6,6 +6,7 @@ import {
   applyCodexEvent,
   aggregateToOpenAIResponse,
   buildCodexRequestBody,
+  promptCacheKey,
   codexFinishReason,
   createAggregate,
   getCodexResponsesUrl,
@@ -104,6 +105,7 @@ export async function handleCodexChatCompletions(
 
   const stream = body.stream === true;
   const codexBody = buildCodexRequestBody(body, true);
+  const cacheKey = promptCacheKey(body);
 
   let backendRes: globalThis.Response;
   try {
@@ -119,6 +121,7 @@ export async function handleCodexChatCompletions(
         accept: "text/event-stream",
         "content-type": "application/json",
         "User-Agent": "hermit-shell/1.0.0",
+        ...(cacheKey ? { "session-id": cacheKey, "x-client-request-id": cacheKey } : {}),
       },
       body: JSON.stringify(codexBody),
     });
@@ -269,6 +272,7 @@ async function pipeStreaming(
       createUsageChunk(ctx.id, ctx.model, ctx.created, {
         input_tokens: agg.usage.prompt_tokens,
         output_tokens: agg.usage.completion_tokens,
+        prompt_tokens_details: { cached_tokens: agg.usage.cached_tokens },
       })
     );
   }

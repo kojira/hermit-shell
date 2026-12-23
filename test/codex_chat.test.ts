@@ -296,6 +296,7 @@ test("ストリーミング: OpenAI chunk 形式で転送し [DONE] で終わる
   const usageChunk = chunks.find((c) => c.usage);
   assert.equal(usageChunk.usage.prompt_tokens, 20);
   assert.equal(usageChunk.usage.completion_tokens, 7);
+  assert.equal(usageChunk.usage.prompt_tokens_details.cached_tokens, 3);
 });
 
 test("backend の 401 はステータスごと透過する（JIT 側のリトライ判定に任せる）", async () => {

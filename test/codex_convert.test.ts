@@ -389,3 +389,18 @@ test("finalText: 単一 message アイテムなら content と同一（後方互
   assert.equal(agg2.textBlocks.length, 1);
   assert.equal(finalText(agg2), agg2.content);
 });
+
+test("リクエストの reasoning_effort と prompt_cache_key を backend へ渡す。無ければ今までどおり", () => {
+  const messages = [{ role: "user", content: "hi" }] as any;
+  const plain = buildCodexRequestBody({ model: "gpt-x", messages }, true);
+  assert.deepEqual(plain.reasoning, { effort: process.env.HERMIT_CODEX_REASONING_EFFORT || "low" });
+  assert.equal("prompt_cache_key" in plain, false);
+  const req = buildCodexRequestBody(
+    { model: "gpt-x", messages, reasoning_effort: "none", prompt_cache_key: "clone:1" },
+    true
+  );
+  assert.deepEqual(req.reasoning, { effort: "none" });
+  assert.equal(req.prompt_cache_key, "clone:1");
+  const bad = buildCodexRequestBody({ model: "gpt-x", messages, prompt_cache_key: "a\r\nb" }, true);
+  assert.equal("prompt_cache_key" in bad, false);
+});

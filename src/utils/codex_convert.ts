@@ -119,6 +119,12 @@ function contentToOutputContent(content: unknown): unknown {
   return [{ type: "output_text", text }];
 }
 
+/** クライアントが送った prompt_cache_key。HTTP ヘッダにも載せるので、使える文字だけを通す。 */
+export function promptCacheKey(body: { [key: string]: unknown }): string | undefined {
+  const key = body.prompt_cache_key;
+  return typeof key === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(key) ? key : undefined;
+}
+
 /** OpenAI chat リクエスト → codex/responses リクエストボディ。 */
 export function buildCodexRequestBody(
   body: OpenAIChatBody,
@@ -182,10 +188,17 @@ export function buildCodexRequestBody(
   };
 
   // reasoning effort: opencrab の運用既定は "low"（chatgpt.rs:264）。env で上書き。
-  const effort = process.env.HERMIT_CODEX_REASONING_EFFORT || "low";
-  if (effort !== "none") {
+  // リクエストの reasoning_effort があればそれを優先し、"none" も明示して送る
+  // （省くと backend 側の既定の推論量になる）。
+  const requested = typeof body.reasoning_effort === "string" ? body.reasoning_effort : "";
+  const effort = requested || process.env.HERMIT_CODEX_REASONING_EFFORT || "low";
+  if (requested || effort !== "none") {
     req.reasoning = { effort };
   }
+
+  // 同じ会話のリクエストを同じプロンプトキャッシュへ寄せる鍵（pi-ai openai-codex-responses.js と同じ項目）。
+  const cacheKey = promptCacheKey(body);
+  if (cacheKey) req.prompt_cache_key = cacheKey;
 
   if (body.tools && body.tools.length > 0) {
     // Responses のツール形は function 直下フラット（opencrab chatgpt.rs:777-787）。
