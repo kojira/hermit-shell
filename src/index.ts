@@ -1,5 +1,6 @@
 import app from "./server";
 import { resolveAuth } from "./utils/auth";
+import { codexStatus } from "./handlers/codex_setup";
 
 const PORT = parseInt(process.env.PORT || "8765", 10);
 const HOST = process.env.HOST || "127.0.0.1";
@@ -18,4 +19,11 @@ app.listen(PORT, HOST, () => {
 
   const auth = resolveAuth();
   console.log(`Auth: ${AUTH_LABELS[auth.method]}`);
+
+  const codex = codexStatus();
+  console.log(
+    codex.configured
+      ? `Codex auth: configured (account ${codex.maskedAccountId})`
+      : "Codex auth: not configured — open /setup to login (gpt-* models unavailable)"
+  );
 });

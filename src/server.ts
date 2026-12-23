@@ -2,6 +2,11 @@ import express from "express";
 import { handleChatCompletions } from "./handlers/chat";
 import { handleModels } from "./handlers/models";
 import {
+  handleCodexSetupFinish,
+  handleCodexSetupStart,
+  handleCodexSetupStatus,
+} from "./handlers/codex_setup";
+import {
   handleClaudeSetupTokenCancel,
   handleClaudeSetupTokenCode,
   handleClaudeSetupTokenStart,
@@ -36,5 +41,10 @@ app.post("/setup/claude/start", handleClaudeSetupTokenStart);
 app.post("/setup/claude/cancel", handleClaudeSetupTokenCancel);
 app.post("/setup/claude/code", handleClaudeSetupTokenCode);
 app.get("/setup/claude/status", handleClaudeSetupTokenStatus);
+
+// OpenAI Codex (ChatGPT サブスク) の OAuth ログイン（localhost 限定・codex_setup.ts 内で 403 判定）
+app.post("/setup/codex/start", handleCodexSetupStart);
+app.post("/setup/codex/finish", handleCodexSetupFinish);
+app.get("/setup/codex/status", handleCodexSetupStatus);
 
 export default app;

@@ -11,7 +11,7 @@ function reason(value: unknown) {
 }
 
 function safeModel(value: unknown) {
-  return typeof value === "string" && /^(?:bonsai(?:-8b)?|claude-(?:haiku|sonnet|opus|fable)-\d(?:-\d)?(?:-\d{8})?)$/.test(value)
+  return typeof value === "string" && /^(?:bonsai(?:-8b)?|claude-(?:haiku|sonnet|opus|fable)-\d(?:-\d)?(?:-\d{8})?|gpt-\d(?:\.\d)?(?:-(?:luna|mini|codex))?)$/.test(value)
     ? value : "unknown";
 }
 
