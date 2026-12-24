@@ -46,12 +46,18 @@ interface AnthropicMessage {
 }
 
 export interface OpenAIChatRequest {
+  reasoning_effort?: string;
   model: string;
   messages: OpenAIMessage[];
   max_tokens?: number;
   max_completion_tokens?: number;
   temperature?: number;
   stream?: boolean;
+}
+
+export function adaptiveThinking(req: OpenAIChatRequest) {
+  if (req.model !== "claude-opus-5-5" || req.reasoning_effort !== "high") return {};
+  return { thinking: { type: "adaptive" }, output_config: { effort: "high" } } as const;
 }
 
 export interface AnthropicRequest {
@@ -75,6 +81,7 @@ export function convertRequest(req: OpenAIChatRequest, apiKey?: string): Anthrop
 
   const result: AnthropicRequest = {
     model: mapModel(req.model),
+    ...adaptiveThinking(req),
     messages: nonSystemMessages.map((m) => ({
       role: m.role as "user" | "assistant",
       content: m.content,

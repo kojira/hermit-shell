@@ -457,3 +457,44 @@ for (const pool of [true, false]) test(`explicit refusal is terminal before tool
     assert.doesNotMatch(JSON.stringify(record), /SECRET/);
   }
 });
+
+for (const mode of ["pool", "legacy"]) {
+  test(`${mode}: Opus 5.5 high is opt-in and private across chat paths`, async t => {
+    const h = await poolHarness(t, (_, res, body) => {
+      res.setHeader("content-type", "text/event-stream");
+      const hidden = ["thinking", "redacted_thinking"].map((type, i) =>
+        event({ type: "content_block_start", index: i + 1, content_block: { type, data: "private-fixture" } }) +
+        event({ type: "content_block_stop", index: i + 1 })).join("");
+      res.end(body.thinking ? success.replace("event: message_delta", hidden + "event: message_delta") : success);
+    });
+    if (mode === "legacy") assert.equal((await h.mutate({ action: "mode", mode })).status, 200);
+    const path = "/v1/chat/completions";
+    const base = { model: "claude-opus-5-5", messages: [{ role: "user", content: "hello" }] };
+    assert.equal((await h.post(path, { ...base, reasoning_effort: "medium" })).status, 400);
+    assert.equal(h.attempts.length, 0);
+    for (const stream of [false, true]) for (const tools of [false, true]) {
+      const r = await h.post(path, { ...base, stream, reasoning_effort: "high", temperature: 1,
+        tools: tools ? [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }] : [] });
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.get("x-hermit-reasoning-effort"), "high");
+      const text = await r.text();
+      assert.match(text, /hello/);
+      assert.doesNotMatch(text, /private-fixture|thinking/);
+      const body = h.attempts.at(-1)!.body;
+      assert.deepEqual(body.thinking, { type: "adaptive" });
+      assert.deepEqual(body.output_config, { effort: "high" });
+      assert.equal(body.reasoning_effort, undefined);
+      assert.equal(body.temperature, undefined);
+      assert.equal(body.tools?.[0].name, tools ? "lookup" : undefined);
+    }
+    for (const fields of [{}, { reasoning_effort: "off" }, { reasoning_effort: "none" },
+      { model: "claude-opus-5-6", reasoning_effort: "high" }]) {
+      const r = await h.post(path, { ...base, ...fields });
+      assert.equal(r.status, 200);
+      assert.equal(r.headers.has("x-hermit-reasoning-effort"), false);
+      const body = h.attempts.at(-1)!.body;
+      assert.equal(body.thinking, undefined);
+      assert.equal(body.output_config, undefined);
+    }
+  });
+}
