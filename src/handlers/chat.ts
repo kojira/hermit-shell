@@ -4,6 +4,7 @@ import { AccountError, getAccountStore } from "../utils/accounts";
 import { getAccountRouter, PoolUnavailableError } from "../utils/account_router";
 import { createAnthropicClient, resolveAuth } from "../utils/auth";
 import {
+  adaptiveThinking,
   convertRequest,
   convertResponse,
   resolveMaxTokens,
@@ -219,6 +220,7 @@ export function buildAnthropicRequestWithTools(
 
   const req: Record<string, unknown> = {
     model: body.model,
+    ...adaptiveThinking(body),
     messages: anthropicMessages,
     max_tokens: resolveMaxTokens(body),
     tools: anthropicTools,
@@ -282,6 +284,19 @@ export async function handleChatCompletions(
     if (isCodexModel(body.model)) {
       await handleCodexChatCompletions(req, res);
       return;
+    }
+
+    if (body.model === "claude-opus-5-5" && body.reasoning_effort !== undefined) {
+      if (body.reasoning_effort === "high") {
+        // Clients can detect older fallback endpoints that silently ignore effort.
+        res.setHeader("X-Hermit-Reasoning-Effort", "high");
+      } else if (body.reasoning_effort !== "off" && body.reasoning_effort !== "none") {
+        res.status(400).json({ error: {
+          message: "Expected high, off or none for reasoning_effort",
+          type: "invalid_request_error", param: "reasoning_effort", code: null,
+        } });
+        return;
+      }
     }
 
     const store = getAccountStore();
@@ -378,6 +393,11 @@ async function streamMessage(
   onOpen?.();
   const message = await accumulateMessage(events as any, onText, diagnostics.upstream);
   diagnostics.anthropicEOF();
+  // Both JSON responses and final SSE chunks can include raw Anthropic blocks.
+  if (params.thinking) {
+    message.content = message.content.filter((block: any) =>
+      block.type !== "thinking" && block.type !== "redacted_thinking");
+  }
   return message;
 }
 
