@@ -55,9 +55,38 @@ export interface OpenAIChatRequest {
   stream?: boolean;
 }
 
-export function adaptiveThinking(req: OpenAIChatRequest) {
-  if (req.model !== "claude-opus-5-5" || req.reasoning_effort !== "high") return {};
-  return { thinking: { type: "adaptive" }, output_config: { effort: "high" } } as const;
+// Keep /v1/models and the exact IDs eligible for high in sync.
+export const CLAUDE_THINKING: ReadonlyMap<string, "adaptive" | "budgeted"> = new Map([
+  ["claude-haiku-4-5", "budgeted"],
+  ["claude-sonnet-4-5", "budgeted"],
+  ["claude-sonnet-4-6", "adaptive"],
+  ["claude-opus-4-5", "budgeted"],
+  ["claude-opus-4-6", "adaptive"],
+  ["claude-opus-5-5", "adaptive"],
+  ["claude-sonnet-5-5", "adaptive"],
+  ["claude-opus-5-6", "adaptive"],
+  ["claude-sonnet-5-6", "adaptive"],
+  ["claude-fable-5-2", "adaptive"],
+]);
+
+// Pi's high budget shares the total token ceiling with the answer.
+export const HIGH_BUDGET = 16384;
+const DEFAULT_MAX_TOKENS = 4096;
+
+export function generationOptions(req: OpenAIChatRequest) {
+  const mode = req.reasoning_effort === "high" && CLAUDE_THINKING.get(req.model);
+  const max_tokens = resolveMaxTokens(req, mode === "budgeted" ? HIGH_BUDGET + DEFAULT_MAX_TOKENS : DEFAULT_MAX_TOKENS);
+  if (mode === "budgeted") {
+    return {
+      max_tokens,
+      thinking: { type: "enabled", budget_tokens: HIGH_BUDGET },
+    } as const;
+  }
+  if (mode === "adaptive") {
+    return { max_tokens, thinking: { type: "adaptive" }, output_config: { effort: "high" } } as const;
+  }
+  const temperature = resolveTemperature(req.model, req.temperature);
+  return temperature === undefined ? { max_tokens } : { max_tokens, temperature };
 }
 
 export interface AnthropicRequest {
@@ -71,8 +100,8 @@ export interface AnthropicRequest {
 
 // Honor the legacy field when both are supplied, preserving existing callers.
 // Pi sends max_completion_tokens for OpenAI-compatible models by default.
-export function resolveMaxTokens(req: Pick<OpenAIChatRequest, "max_tokens" | "max_completion_tokens">): number {
-  return req.max_tokens ?? req.max_completion_tokens ?? 4096;
+export function resolveMaxTokens(req: Pick<OpenAIChatRequest, "max_tokens" | "max_completion_tokens">, fallback = DEFAULT_MAX_TOKENS): number {
+  return req.max_tokens ?? req.max_completion_tokens ?? fallback;
 }
 
 export function convertRequest(req: OpenAIChatRequest, apiKey?: string): AnthropicRequest {
@@ -81,12 +110,11 @@ export function convertRequest(req: OpenAIChatRequest, apiKey?: string): Anthrop
 
   const result: AnthropicRequest = {
     model: mapModel(req.model),
-    ...adaptiveThinking(req),
+    ...generationOptions(req),
     messages: nonSystemMessages.map((m) => ({
       role: m.role as "user" | "assistant",
       content: m.content,
     })),
-    max_tokens: resolveMaxTokens(req),
   };
 
   const systemBlocks: Array<{type: string; text: string}> = [];
@@ -98,11 +126,6 @@ export function convertRequest(req: OpenAIChatRequest, apiKey?: string): Anthrop
   }
   if (systemBlocks.length > 0) {
     result.system = systemBlocks;
-  }
-
-  const temperature = resolveTemperature(result.model, req.temperature);
-  if (temperature !== undefined) {
-    result.temperature = temperature;
   }
 
   if (req.stream !== undefined) {

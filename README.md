@@ -179,6 +179,17 @@ HERMIT_SETUP_ALLOW_CIDR=192.168.0.0/16 ./start.sh
 
 ---
 
+## Claude の `reasoning_effort`
+
+`/v1/models` 掲載の Claude では `high` を明示した場合だけ thinking を有効にし、
+成功時に `X-Hermit-Reasoning-Effort: high` を返します。省略・`off`・`none` は従来どおりです。
+
+- 4.6 以降は adaptive thinking と `output_config.effort: high` を使用します。
+- 4.5 は thinking に 16,384 トークンを割り当て、回答込みの上限は既定で 20,480 です。
+  `max_tokens`（優先）または `max_completion_tokens` を指定する場合、16,384 以下は HTTP 400 です。
+- モデル一覧は静的で、上流での利用可否は保証されません。別モデルや低い effort に切り替えず、
+  上流のモデル未提供エラー（404 など）を返します。
+
 ## 使用例
 
 ```bash

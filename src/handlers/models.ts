@@ -1,20 +1,9 @@
+import { CLAUDE_THINKING } from "../utils/convert";
 import { Request, Response } from "express";
 import { CODEX_MODELS } from "../utils/codex_convert";
 
 export function handleModels(_req: Request, res: Response): void {
-  const CLAUDE_MODELS = [
-    "claude-haiku-4-5",
-    "claude-sonnet-4-5",
-    "claude-sonnet-4-6",
-    "claude-opus-4-5",
-    "claude-opus-4-6",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "claude-opus-5-6",
-    "claude-sonnet-5-6",
-    "claude-fable-5-2",
-  ];
-  const models = CLAUDE_MODELS.map((id) => ({
+  const models = Array.from(CLAUDE_THINKING.keys()).map((id) => ({
     id,
     object: "model",
     created: 1700000000,

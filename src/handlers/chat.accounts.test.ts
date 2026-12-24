@@ -459,42 +459,83 @@ for (const pool of [true, false]) test(`explicit refusal is terminal before tool
 });
 
 for (const mode of ["pool", "legacy"]) {
-  test(`${mode}: Opus 5.5 high is opt-in and private across chat paths`, async t => {
+  test(`${mode}: catalog Claude high is opt-in and private across chat paths`, async t => {
     const h = await poolHarness(t, (_, res, body) => {
       res.setHeader("content-type", "text/event-stream");
       const hidden = ["thinking", "redacted_thinking"].map((type, i) =>
         event({ type: "content_block_start", index: i + 1, content_block: { type, data: "private-fixture" } }) +
         event({ type: "content_block_stop", index: i + 1 })).join("");
-      res.end(body.thinking ? success.replace("event: message_delta", hidden + "event: message_delta") : success);
+      const tool = body.tools?.length ?
+        event({ type: "content_block_start", index: 3, content_block: { type: "tool_use", id: "call1", name: "lookup", input: {} } }) +
+        event({ type: "content_block_delta", index: 3, delta: { type: "input_json_delta", partial_json: '{"key":42}' } }) +
+        event({ type: "content_block_stop", index: 3 }) : "";
+      const reply = tool ? success.replace("end_turn", "tool_use") : success;
+      res.end(body.thinking ? reply.replace("event: message_delta", hidden + tool + "event: message_delta") : reply);
     });
     if (mode === "legacy") assert.equal((await h.mutate({ action: "mode", mode })).status, 200);
     const path = "/v1/chat/completions";
     const base = { model: "claude-opus-5-5", messages: [{ role: "user", content: "hello" }] };
-    assert.equal((await h.post(path, { ...base, reasoning_effort: "medium" })).status, 400);
-    assert.equal(h.attempts.length, 0);
-    for (const stream of [false, true]) for (const tools of [false, true]) {
-      const r = await h.post(path, { ...base, stream, reasoning_effort: "high", temperature: 1,
-        tools: tools ? [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }] : [] });
-      assert.equal(r.status, 200);
-      assert.equal(r.headers.get("x-hermit-reasoning-effort"), "high");
-      const text = await r.text();
-      assert.match(text, /hello/);
-      assert.doesNotMatch(text, /private-fixture|thinking/);
-      const body = h.attempts.at(-1)!.body;
-      assert.deepEqual(body.thinking, { type: "adaptive" });
-      assert.deepEqual(body.output_config, { effort: "high" });
-      assert.equal(body.reasoning_effort, undefined);
-      assert.equal(body.temperature, undefined);
-      assert.equal(body.tools?.[0].name, tools ? "lookup" : undefined);
-    }
-    for (const fields of [{}, { reasoning_effort: "off" }, { reasoning_effort: "none" },
-      { model: "claude-opus-5-6", reasoning_effort: "high" }]) {
-      const r = await h.post(path, { ...base, ...fields });
-      assert.equal(r.status, 200);
+    const budget = { ...base, model: "claude-haiku-4-5", reasoning_effort: "high" };
+    for (const request of [
+      { ...base, reasoning_effort: "medium" }, { ...budget, model: "claude-unknown" },
+      { ...budget, max_tokens: 16384, max_completion_tokens: 32000 }, { ...budget, max_completion_tokens: 1024 },
+    ]) {
+      const r = await h.post(path, request);
+      assert.equal(r.status, 400);
       assert.equal(r.headers.has("x-hermit-reasoning-effort"), false);
-      const body = h.attempts.at(-1)!.body;
-      assert.equal(body.thinking, undefined);
-      assert.equal(body.output_config, undefined);
     }
+    assert.equal(h.attempts.length, 0);
+    const catalog = await (await fetch(h.url + "/v1/models")).json() as { data: { id: string }[] };
+    const models = catalog.data.filter(m => m.id.startsWith("claude-"));
+    assert.equal(models.length, 10);
+    for (const { id: model } of models) {
+      const budgeted = model.endsWith("-4-5");
+      for (const stream of [false, true]) for (const tools of [false, true]) {
+        const r = await h.post(path, { ...base, model, stream, reasoning_effort: "high", temperature: 0.4,
+          ...(tools ? { max_completion_tokens: 32000 } : {}),
+          tools: tools ? [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }] : [] });
+        assert.equal(r.status, 200);
+        assert.equal(r.headers.get("x-hermit-reasoning-effort"), "high");
+        const text = await r.text();
+        assert.match(text, /hello/);
+        assert.doesNotMatch(text, /private-fixture|thinking/);
+        if (tools) assert.match(text, /tool_calls.*lookup.*42/);
+        if (stream) assert.match(text, /data: \[DONE\]/);
+        const body = h.attempts.at(-1)!.body;
+        assert.equal(body.model, model);
+        assert.equal(body.max_tokens, tools ? 32000 : budgeted ? 20480 : 4096);
+        assert.deepEqual(body.thinking, budgeted ? { type: "enabled", budget_tokens: 16384 } : { type: "adaptive" });
+        assert.deepEqual(body.output_config, budgeted ? undefined : { effort: "high" });
+        assert.equal(body.reasoning_effort, undefined);
+        assert.equal(body.temperature, undefined);
+        assert.equal(body.tools?.[0].name, tools ? "lookup" : undefined);
+      }
+      for (const fields of [{}, { reasoning_effort: "off" }, { reasoning_effort: "none" }]) {
+        const r = await h.post(path, { ...base, model, temperature: 0.4, ...fields });
+        assert.equal(r.status, 200);
+        assert.equal(r.headers.has("x-hermit-reasoning-effort"), false);
+        const body = h.attempts.at(-1)!.body;
+        assert.equal(body.max_tokens, 4096);
+        if (budgeted) assert.equal(body.temperature, 0.4);
+        assert.equal(body.thinking, undefined);
+        assert.equal(body.output_config, undefined);
+      }
+    }
+  });
+
+  test(`${mode}: unavailable Claude high propagates 404 without substitution`, async t => {
+    const h = await poolHarness(t, (_, res) => {
+      res.writeHead(404, { "content-type": "application/json" });
+      res.end(JSON.stringify({ error: { type: "not_found_error", message: "model unavailable" } }));
+    });
+    if (mode === "legacy") await h.mutate({ action: "mode", mode });
+    const model = "claude-sonnet-4-5";
+    for (const stream of [false, true]) {
+      const r = await h.post("/v1/chat/completions", { model, stream, reasoning_effort: "high",
+        messages: [{ role: "user", content: "hello" }] });
+      assert.equal(r.status, 404);
+      assert.equal(r.headers.has("x-hermit-reasoning-effort"), false);
+    }
+    assert.deepEqual(h.attempts.map(a => a.body.model), [model, model]);
   });
 }

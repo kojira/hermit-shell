@@ -4,11 +4,11 @@ import { AccountError, getAccountStore } from "../utils/accounts";
 import { getAccountRouter, PoolUnavailableError } from "../utils/account_router";
 import { createAnthropicClient, resolveAuth } from "../utils/auth";
 import {
-  adaptiveThinking,
+  CLAUDE_THINKING,
+  HIGH_BUDGET,
+  generationOptions,
   convertRequest,
   convertResponse,
-  resolveMaxTokens,
-  resolveTemperature,
   OpenAIChatRequest,
 } from "../utils/convert";
 import {
@@ -220,20 +220,14 @@ export function buildAnthropicRequestWithTools(
 
   const req: Record<string, unknown> = {
     model: body.model,
-    ...adaptiveThinking(body),
+    ...generationOptions(body),
     messages: anthropicMessages,
-    max_tokens: resolveMaxTokens(body),
     tools: anthropicTools,
   };
 
   if (systemBlocks.length > 0) {
     req.system = systemBlocks;
   }
-  const temperature = resolveTemperature(body.model, body.temperature);
-  if (temperature !== undefined) {
-    req.temperature = temperature;
-  }
-
   return req;
 }
 
@@ -286,11 +280,23 @@ export async function handleChatCompletions(
       return;
     }
 
-    if (body.model === "claude-opus-5-5" && body.reasoning_effort !== undefined) {
+    if (body.reasoning_effort !== undefined) {
       if (body.reasoning_effort === "high") {
+        const mode = CLAUDE_THINKING.get(body.model);
+        const limit = body.max_tokens ?? body.max_completion_tokens;
+        if (!mode || (mode === "budgeted" && limit !== undefined &&
+            (!Number.isSafeInteger(limit) || limit <= HIGH_BUDGET))) {
+          res.status(400).json({ error: {
+            message: !mode ? "High effort is unsupported for this model" : `High effort requires more than ${HIGH_BUDGET} total tokens`,
+            type: "invalid_request_error",
+            param: !mode ? "reasoning_effort" : body.max_tokens != null ? "max_tokens" : "max_completion_tokens",
+            code: null,
+          } });
+          return;
+        }
         // Clients can detect older fallback endpoints that silently ignore effort.
         res.setHeader("X-Hermit-Reasoning-Effort", "high");
-      } else if (body.reasoning_effort !== "off" && body.reasoning_effort !== "none") {
+      } else if (CLAUDE_THINKING.has(body.model) && body.reasoning_effort !== "off" && body.reasoning_effort !== "none") {
         res.status(400).json({ error: {
           message: "Expected high, off or none for reasoning_effort",
           type: "invalid_request_error", param: "reasoning_effort", code: null,
@@ -337,6 +343,7 @@ export async function handleChatCompletions(
       }
     }
   } catch (error: any) {
+    if (!res.headersSent) res.removeHeader("X-Hermit-Reasoning-Effort");
     if (error instanceof AccountError) {
       res.status(error.status).json({ error: { message: error.code, code: error.code, type: "api_error" } });
       return;
@@ -424,6 +431,7 @@ function sendConverted(res: Response, diagnostics: Diagnostics, message: any, mo
       .map((block: any) => block.type === "text" && typeof block.text === "string" ? block.text : "")
       .join("");
     diagnostics.fields.convertedTextLength = partialText.length;
+    res.removeHeader("X-Hermit-Reasoning-Effort");
     res.status(400).json({ error: { ...refusalError, partial_text: partialText } });
     return;
   }
@@ -504,7 +512,10 @@ async function runSseStream(
   } catch (error: unknown) {
     if (controller.signal.aborted || isAbortError(error)) return;
     diagnostics.fields.failed = true;
-    if (execute && !res.headersSent) { sendPoolError(res, error); return; }
+    if (!res.headersSent && (execute || anthropicReq.thinking)) {
+      sendUpstreamError(res, error);
+      return;
+    }
 
     if (res.writableEnded) return;
     if (sendRateLimitResponse(res, error)) return;
@@ -584,7 +595,8 @@ async function handleStreamingWithTools(
 }
 
 
-function sendPoolError(res: Response, error: any): void {
+function sendUpstreamError(res: Response, error: any): void {
+  res.removeHeader("X-Hermit-Reasoning-Effort");
   if (error instanceof PoolUnavailableError || error instanceof AccountError) {
     if (error instanceof PoolUnavailableError && error.retryAfter) res.setHeader("Retry-After", error.retryAfter);
     const exhausted = error.code === "all_accounts_exhausted";
@@ -629,6 +641,6 @@ async function handlePoolChat(res: Response, diagnostics: Diagnostics, body: Ope
       sendConverted(res, diagnostics, message, body.model, hasTools(body));
     }
   } catch (error) {
-    if (!controller.signal.aborted && !res.writableEnded) sendPoolError(res, error);
+    if (!controller.signal.aborted && !res.writableEnded) sendUpstreamError(res, error);
   } finally { res.off("close", abort); }
 }
