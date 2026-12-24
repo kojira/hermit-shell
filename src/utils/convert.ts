@@ -55,7 +55,7 @@ export interface OpenAIChatRequest {
   stream?: boolean;
 }
 
-// Keep /v1/models and the exact IDs eligible for high in sync.
+// Keep /v1/models and the exact IDs eligible for thinking in sync.
 export const CLAUDE_THINKING: ReadonlyMap<string, "adaptive" | "budgeted"> = new Map([
   ["claude-haiku-4-5", "budgeted"],
   ["claude-sonnet-4-5", "budgeted"],
@@ -69,24 +69,37 @@ export const CLAUDE_THINKING: ReadonlyMap<string, "adaptive" | "budgeted"> = new
   ["claude-fable-5-2", "adaptive"],
 ]);
 
-// Pi's high budget shares the total token ceiling with the answer.
-export const HIGH_BUDGET = 16384;
+// Pi's manual thinking budgets share the total ceiling with the answer.
+const budgets = new Map([["minimal", 1024], ["low", 2048], ["medium", 8192], ["high", 16384]]);
 const DEFAULT_MAX_TOKENS = 4096;
 
-export function generationOptions(req: OpenAIChatRequest) {
-  const mode = req.reasoning_effort === "high" && CLAUDE_THINKING.get(req.model);
-  const max_tokens = resolveMaxTokens(req, mode === "budgeted" ? HIGH_BUDGET + DEFAULT_MAX_TOKENS : DEFAULT_MAX_TOKENS);
+export function thinkingOptions(model: string, level: string) {
+  const mode = CLAUDE_THINKING.get(model);
+  if (!mode) return;
+  if (level === "off" || level === "none") {
+    if (model.includes("-4-")) return { thinking: { type: "disabled" } } as const;
+    return;
+  }
   if (mode === "budgeted") {
+    const budget_tokens = budgets.get(level);
+    if (!budget_tokens) return;
     return {
-      max_tokens,
-      thinking: { type: "enabled", budget_tokens: HIGH_BUDGET },
+      thinking: { type: "enabled", budget_tokens },
+      ...(model === "claude-opus-4-5" && level !== "minimal" ? { output_config: { effort: level } } : {}),
     } as const;
   }
-  if (mode === "adaptive") {
-    return { max_tokens, thinking: { type: "adaptive" }, output_config: { effort: "high" } } as const;
+  if (["low", "medium", "high", "max"].includes(level) || (level === "xhigh" && !model.endsWith("-4-6"))) {
+    return { thinking: { type: "adaptive" }, output_config: { effort: level } } as const;
   }
+}
+
+export function generationOptions(req: OpenAIChatRequest) {
+  const options = req.reasoning_effort && thinkingOptions(req.model, req.reasoning_effort);
+  const budget = options && options.thinking.type === "enabled" ? options.thinking.budget_tokens : 0;
+  const max_tokens = resolveMaxTokens(req, DEFAULT_MAX_TOKENS + budget);
+  if (options && options.thinking.type !== "disabled") return { max_tokens, ...options };
   const temperature = resolveTemperature(req.model, req.temperature);
-  return temperature === undefined ? { max_tokens } : { max_tokens, temperature };
+  return { max_tokens, ...(options || {}), ...(temperature === undefined ? {} : { temperature }) };
 }
 
 export interface AnthropicRequest {
