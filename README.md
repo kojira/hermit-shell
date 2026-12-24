@@ -181,12 +181,14 @@ HERMIT_SETUP_ALLOW_CIDR=192.168.0.0/16 ./start.sh
 
 ## Claude の `reasoning_effort`
 
-`/v1/models` 掲載の Claude では `high` を明示した場合だけ thinking を有効にし、
-成功時に `X-Hermit-Reasoning-Effort: high` を返します。省略・`off`・`none` は従来どおりです。
+省略時は上流の既定値を使います。明示した値は `X-Hermit-Reasoning-Effort` で確認できます。
+未対応値は HTTP 400 です。`off`（別名 `none`）は 4.x のみです。
 
-- 4.6 以降は adaptive thinking と `output_config.effort: high` を使用します。
-- 4.5 は thinking に 16,384 トークンを割り当て、回答込みの上限は既定で 20,480 です。
-  `max_tokens`（優先）または `max_completion_tokens` を指定する場合、16,384 以下は HTTP 400 です。
+- 4.5: `minimal` / `low` / `medium` / `high` は Pi の予算 1024 / 2048 / 8192 / 16384。
+  上限は既定で予算 + 4096。`max_tokens`（優先）または `max_completion_tokens` は予算を超える必要があります。
+  Opus のみ `minimal` 以外は `output_config.effort` も送ります。Sonnet 4.5 は旧仕様です。
+- 4.6: adaptive + `low` / `medium` / `high` / `max`。
+- 5.x: adaptive + `low` / `medium` / `high` / `xhigh` / `max`。完全な無効化はできません。
 - モデル一覧は静的で、上流での利用可否は保証されません。別モデルや低い effort に切り替えず、
   上流のモデル未提供エラー（404 など）を返します。
 

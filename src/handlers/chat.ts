@@ -4,8 +4,7 @@ import { AccountError, getAccountStore } from "../utils/accounts";
 import { getAccountRouter, PoolUnavailableError } from "../utils/account_router";
 import { createAnthropicClient, resolveAuth } from "../utils/auth";
 import {
-  CLAUDE_THINKING,
-  HIGH_BUDGET,
+  thinkingOptions,
   generationOptions,
   convertRequest,
   convertResponse,
@@ -281,28 +280,20 @@ export async function handleChatCompletions(
     }
 
     if (body.reasoning_effort !== undefined) {
-      if (body.reasoning_effort === "high") {
-        const mode = CLAUDE_THINKING.get(body.model);
-        const limit = body.max_tokens ?? body.max_completion_tokens;
-        if (!mode || (mode === "budgeted" && limit !== undefined &&
-            (!Number.isSafeInteger(limit) || limit <= HIGH_BUDGET))) {
-          res.status(400).json({ error: {
-            message: !mode ? "High effort is unsupported for this model" : `High effort requires more than ${HIGH_BUDGET} total tokens`,
-            type: "invalid_request_error",
-            param: !mode ? "reasoning_effort" : body.max_tokens != null ? "max_tokens" : "max_completion_tokens",
-            code: null,
-          } });
-          return;
-        }
-        // Clients can detect older fallback endpoints that silently ignore effort.
-        res.setHeader("X-Hermit-Reasoning-Effort", "high");
-      } else if (CLAUDE_THINKING.has(body.model) && body.reasoning_effort !== "off" && body.reasoning_effort !== "none") {
+      const options = thinkingOptions(body.model, body.reasoning_effort);
+      const limit = body.max_tokens ?? body.max_completion_tokens;
+      const budget = options?.thinking.type === "enabled" ? options.thinking.budget_tokens : 0;
+      if (!options || (budget && limit !== undefined && (!Number.isSafeInteger(limit) || limit <= budget))) {
         res.status(400).json({ error: {
-          message: "Expected high, off or none for reasoning_effort",
-          type: "invalid_request_error", param: "reasoning_effort", code: null,
+          message: !options ? "Unsupported reasoning_effort for this model" : `Thinking requires more than ${budget} total tokens`,
+          type: "invalid_request_error",
+          param: !options ? "reasoning_effort" : body.max_tokens != null ? "max_tokens" : "max_completion_tokens",
+          code: null,
         } });
         return;
       }
+      // Clients can detect older fallback endpoints that silently ignore effort.
+      res.setHeader("X-Hermit-Reasoning-Effort", body.reasoning_effort);
     }
 
     const store = getAccountStore();

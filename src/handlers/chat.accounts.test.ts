@@ -477,7 +477,7 @@ for (const mode of ["pool", "legacy"]) {
     const base = { model: "claude-opus-5-5", messages: [{ role: "user", content: "hello" }] };
     const budget = { ...base, model: "claude-haiku-4-5", reasoning_effort: "high" };
     for (const request of [
-      { ...base, reasoning_effort: "medium" }, { ...budget, model: "claude-unknown" },
+      { ...base, reasoning_effort: "minimal" }, { ...budget, model: "claude-unknown" },
       { ...budget, max_tokens: 16384, max_completion_tokens: 32000 }, { ...budget, max_completion_tokens: 1024 },
     ]) {
       const r = await h.post(path, request);
@@ -505,20 +505,30 @@ for (const mode of ["pool", "legacy"]) {
         assert.equal(body.model, model);
         assert.equal(body.max_tokens, tools ? 32000 : budgeted ? 20480 : 4096);
         assert.deepEqual(body.thinking, budgeted ? { type: "enabled", budget_tokens: 16384 } : { type: "adaptive" });
-        assert.deepEqual(body.output_config, budgeted ? undefined : { effort: "high" });
+        assert.deepEqual(body.output_config, budgeted && model !== "claude-opus-4-5" ? undefined : { effort: "high" });
         assert.equal(body.reasoning_effort, undefined);
         assert.equal(body.temperature, undefined);
         assert.equal(body.tools?.[0].name, tools ? "lookup" : undefined);
       }
-      for (const fields of [{}, { reasoning_effort: "off" }, { reasoning_effort: "none" }]) {
-        const r = await h.post(path, { ...base, model, temperature: 0.4, ...fields });
-        assert.equal(r.status, 200);
-        assert.equal(r.headers.has("x-hermit-reasoning-effort"), false);
+      const budgets = new Map([["minimal", 1024], ["low", 2048], ["medium", 8192], ["high", 16384]]);
+      for (const level of [undefined, "off", "none", "minimal", "low", "medium", "high", "xhigh", "max"]) {
+        const off = level === "off" || level === "none";
+        const allowed = !level || (off ? model.includes("-4-") : budgeted ? budgets.has(level) :
+          level !== "minimal" && !(level === "xhigh" && model.endsWith("-4-6")));
+        const before: number = h.attempts.length;
+        const r = await h.post(path, { ...base, model, temperature: 0.4, reasoning_effort: level });
+        assert.equal(r.status, allowed ? 200 : 400, `${model}/${level}`);
+        assert.equal(h.attempts.length, before + Number(allowed));
+        assert.equal(r.headers.get("x-hermit-reasoning-effort"), allowed && level || null);
+        if (!allowed) continue;
         const body = h.attempts.at(-1)!.body;
-        assert.equal(body.max_tokens, 4096);
-        if (budgeted) assert.equal(body.temperature, 0.4);
-        assert.equal(body.thinking, undefined);
-        assert.equal(body.output_config, undefined);
+        const tokens = budgeted && level ? budgets.get(level) : undefined;
+        assert.equal(body.max_tokens, 4096 + (tokens ?? 0));
+        if (budgeted && (!level || off)) assert.equal(body.temperature, 0.4);
+        assert.deepEqual(body.thinking, !level ? undefined : off ? { type: "disabled" } : tokens ?
+          { type: "enabled", budget_tokens: tokens } : { type: "adaptive" });
+        assert.deepEqual(body.output_config, level && !off && (!budgeted ||
+          (model === "claude-opus-4-5" && level !== "minimal")) ? { effort: level } : undefined);
       }
     }
   });
